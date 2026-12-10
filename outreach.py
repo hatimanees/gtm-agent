@@ -287,7 +287,8 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
 
 
 def _execute(p, d):
-    a, text = d["action"], (d.get("text") or "").strip()
+    a = d["action"]  # em/en dashes are the #1 "written by AI" tell; the prompt alone doesn't stop them
+    text = re.sub(r"\s*[—–]\s*", ", ", (d.get("text") or "").strip())
     if a == "linkedin_invite":
         note = text if len(text) <= 200 else ""
         r = unipile.li_invite(p["li_id"], note)
