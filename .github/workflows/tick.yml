@@ -1,0 +1,12 @@
+# Backstop wake-up for the free Render instance; the app also ticks itself every 5 min while awake.
+name: outreach-tick
+on:
+  schedule: [{cron: "*/30 * * * *"}]
+  workflow_dispatch:
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -fsS -m 150 --retry 2 -X POST "$TICK_URL"
+        env:
+          TICK_URL: ${{ secrets.TICK_URL }}

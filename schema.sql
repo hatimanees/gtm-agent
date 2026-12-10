@@ -1,0 +1,133 @@
+-- Lives in its own schema (not `public`) so Supabase's REST API never exposes it to the anon key.
+-- Every row is tenant-scoped; the agent can only ever touch its current tenant's rows (enforced in db.py).
+create schema if not exists gtm;
+
+create table if not exists gtm.tenants (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  website text,
+  created_at timestamptz not null default now()
+);
+
+-- Stage 1: understand the company
+create table if not exists gtm.company_profiles (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null unique references gtm.tenants on delete cascade,
+  name text, website text, one_liner text, product text, pricing text,
+  target_market text, value_props jsonb, proof_points jsonb, details jsonb,
+  sources jsonb,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+
+create table if not exists gtm.competitors (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  name text not null, website text, positioning text, pricing text,
+  strengths jsonb, weaknesses jsonb, details jsonb, sources jsonb,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+
+-- Free-form facts the agent learns that don't fit a structured table
+create table if not exists gtm.knowledge (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  topic text not null, content text not null, source_url text,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+
+-- Stage 2: ICP + personas
+create table if not exists gtm.icps (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  name text not null, status text not null default 'draft' check (status in ('draft','active','archived')),
+  firmographics jsonb, technographics jsonb, buying_triggers jsonb, negative_icp jsonb,
+  rationale text, details jsonb,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+
+create table if not exists gtm.personas (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  icp_id uuid references gtm.icps on delete cascade,
+  name text not null, titles jsonb,
+  role text check (role in ('economic_buyer','champion','influencer','user','blocker')),
+  pains jsonb, goals jsonb, objections jsonb, details jsonb,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+
+-- Stage 3: GTM strategy
+create table if not exists gtm.strategies (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  icp_id uuid references gtm.icps on delete set null,
+  name text not null, status text not null default 'draft' check (status in ('draft','active','archived')),
+  motion text, channels jsonb, messaging_pillars jsonb, funnel jsonb, targets jsonb, constraints jsonb, details jsonb,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+
+-- Stage 4: assets. Agent suggests (asset_requests), user uploads (assets), multimodal model evaluates.
+create table if not exists gtm.asset_requests (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  name text not null, asset_type text, why text, priority int not null default 2 check (priority between 1 and 3),
+  status text not null default 'needed' check (status in ('needed','uploaded','skipped')),
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+
+create table if not exists gtm.assets (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  request_id uuid references gtm.asset_requests on delete set null,
+  filename text not null, mime_type text, size_bytes int, storage_path text not null,
+  score int, evaluation jsonb, extracted jsonb,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+
+create table if not exists gtm.chat_messages (
+  id bigserial primary key,
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  role text not null check (role in ('user','assistant')),
+  content text not null, tools jsonb,
+  created_at timestamptz not null default now()
+);
+
+-- Part 3: outreach. One row per person; the agent plans each prospect individually toward `objective`.
+create table if not exists gtm.prospects (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  name text, company text, title text, email text, linkedin_url text,
+  data jsonb,               -- the full uploaded row, every column
+  research jsonb,           -- LinkedIn profile + company notes gathered before the first touch
+  objective text not null,
+  status text not null default 'new' check (status in
+    ('new','active','engaged','meeting','not_interested','do_not_contact','completed','error')),
+  paused boolean not null default false,
+  plan text,                -- agent's own words: what it will do next and why
+  next_action_at timestamptz default now(),
+  flag_level text check (flag_level in ('info','action','done')), flag_reason text,
+  li_id text, li_state text, li_chat_id text,   -- li_state: connected | invite_pending | not_connected
+  last_email_id text, email_subject text,
+  last_synced_at timestamptz, locked_until timestamptz,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+create unique index if not exists prospects_email_uq on gtm.prospects (tenant_id, lower(email)) where email is not null;
+create unique index if not exists prospects_li_uq on gtm.prospects (tenant_id, linkedin_url) where linkedin_url is not null;
+
+-- Timeline of every touch in and out (plus system events like "connection accepted").
+create table if not exists gtm.touches (
+  id bigserial primary key,
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  prospect_id uuid not null references gtm.prospects on delete cascade,
+  channel text not null,    -- linkedin_invite | linkedin | email | event
+  direction text not null check (direction in ('out','in','event')),
+  subject text, body text, external_id text,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists touches_ext_uq on gtm.touches (prospect_id, external_id) where external_id is not null;
+
+do $$ declare t text; begin
+  foreach t in array array['company_profiles','competitors','knowledge','icps','personas','strategies','asset_requests','assets','chat_messages','prospects','touches'] loop
+    execute format('create index if not exists %1$s_tenant_idx on gtm.%1$s (tenant_id)', t);
+  end loop;
+end $$;
+

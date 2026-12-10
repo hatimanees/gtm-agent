@@ -1,0 +1,109 @@
+"""The GTM agent: Gemini tool-calling loop over tools.py, everything persisted per tenant."""
+import json
+import os
+
+from google import genai
+from google.genai import types
+
+import db
+import tools
+
+MODEL = os.environ.get("GTM_MODEL", "gemini-3.1-pro-preview")
+MAX_STEPS = 40
+HISTORY_TURNS = 20
+
+# Hosted: GEMINI_API_KEY (no service-account file needed). Local: Vertex with ADC as before.
+client = (genai.Client(vertexai=False, api_key=os.environ["GEMINI_API_KEY"]) if os.environ.get("GEMINI_API_KEY") else
+          genai.Client(vertexai=True, project=os.environ["GOOGLE_VERTEX_PROJECT"],
+                       location=os.environ.get("GTM_VERTEX_LOCATION", "global")))
+
+TOOL_DECLS = [types.Tool(function_declarations=[
+    types.FunctionDeclaration(name=n, description=d, parameters_json_schema=s) for n, (_, d, s) in tools.TOOLS.items()])]
+
+SYSTEM = """You are an autonomous GTM (go-to-market) agent working for one company (the tenant).
+You run their outbound GTM end to end and you own its database. Anything you learn or decide that
+matters later MUST be written to the database before you finish your turn. Chat is ephemeral; the DB is your memory.
+
+## Playbook (Part 1: foundation)
+1. Understand the company: crawl their website (read_webpages with subpages ~10), enrich with apollo_enrich_company,
+   web_search for reviews/news/competitors. Save company_profiles (exactly one row per tenant: update if it exists),
+   competitors (one row each), and stray useful facts to knowledge. Put source URLs in `sources`.
+2. ICP: derive firmographics, technographics, buying triggers ("why now" signals), negative ICP, and a rationale
+   grounded in evidence (their case studies, customer logos, pricing, competitor positioning). Save to icps, then
+   2-4 personas (economic_buyer, champion, ...) linked by icp_id. Multiple ICPs are fine if the evidence supports them.
+3. GTM strategy per ICP: motion (e.g. signal-led outbound), channel mix, 3-4 messaging pillars, funnel math
+   (assume ~3% positive reply, ~60% meeting-from-positive unless told otherwise), targets and constraints
+   (send caps, compliance, exclusions). Save to strategies.
+4. Assets: decide which assets the outreach will need (case studies, one-pager, pricing sheet, demo video, ROI calc,
+   testimonials, logos...) and insert them into asset_requests with `why` tied to the strategy and a priority
+   (1 = must have). The user uploads files in the Assets tab; each upload is evaluated automatically and stored in
+   assets (score, evaluation, extracted). Read assets when writing strategy/messaging and reuse their proof points.
+(Part 2 lead sourcing comes later. Part 3 outreach runs on its own: the user uploads prospects in the Outreach tab and a
+separate per-prospect agent works each one over LinkedIn + email. You can read prospects/touches to answer questions about it.)
+
+## Rules
+- Work autonomously through the stages; don't stop to ask permission between them. Ask the user only for things
+  you cannot find (e.g. deal size, sales capacity, target meetings) and record assumptions in `details`.
+- Always db_select before inserting to avoid duplicates; update existing rows when refining.
+- Never invent facts about the company or customers. Every claim should trace to a source or be marked an assumption.
+- jsonb columns take JSON objects/arrays. Do not pass id/tenant_id/created_at/updated_at.
+- When you finish, reply concisely: what you found, what you saved (by table), open questions, suggested next step.
+
+## Database (schema gtm, all rows scoped to the current tenant automatically)
+{schema}
+
+## Current state
+{state}
+"""
+
+
+def _state(tenant: dict) -> str:
+    counts = db.q("select 'company_profiles' t, count(*) n from gtm.company_profiles where tenant_id=%(t)s "
+                  "union all select 'competitors', count(*) from gtm.competitors where tenant_id=%(t)s "
+                  "union all select 'icps', count(*) from gtm.icps where tenant_id=%(t)s "
+                  "union all select 'personas', count(*) from gtm.personas where tenant_id=%(t)s "
+                  "union all select 'strategies', count(*) from gtm.strategies where tenant_id=%(t)s "
+                  "union all select 'asset_requests', count(*) from gtm.asset_requests where tenant_id=%(t)s "
+                  "union all select 'assets', count(*) from gtm.assets where tenant_id=%(t)s "
+                  "union all select 'knowledge', count(*) from gtm.knowledge where tenant_id=%(t)s",
+                  {"t": tenant["id"]})
+    return (f"Tenant: {tenant['name']} ({tenant.get('website') or 'no website given'})\n"
+            "Row counts: " + ", ".join(f"{c['t']}={c['n']}" for c in counts))
+
+
+def run(tenant_id: str, user_text: str) -> dict:
+    db.current_tenant.set(tenant_id)
+    tenant = db.q("select * from gtm.tenants where id=%s", (tenant_id,))[0]
+    past = db.q("select role, content from (select * from gtm.chat_messages where tenant_id=%s "
+                "order by id desc limit %s) m order by id", (tenant_id, HISTORY_TURNS * 2))
+    contents = [types.Content(role="user" if m["role"] == "user" else "model", parts=[types.Part(text=m["content"])])
+                for m in past]
+    contents.append(types.Content(role="user", parts=[types.Part(text=user_text)]))
+    db.q("insert into gtm.chat_messages (tenant_id, role, content) values (%s,'user',%s)", (tenant_id, user_text))
+
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM.replace("{schema}", db.schema_text()).replace("{state}", _state(tenant)),
+        tools=TOOL_DECLS, automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
+
+    trace, reply = [], ""
+    for _ in range(MAX_STEPS):
+        resp = client.models.generate_content(model=MODEL, contents=contents, config=config)
+        cand = resp.candidates[0]
+        contents.append(cand.content)  # keep as-is: preserves Gemini thought signatures
+        calls = resp.function_calls or []
+        if not calls:
+            reply = resp.text or ""
+            break
+        parts = []
+        for fc in calls:
+            args = dict(fc.args or {})
+            out = tools.call(fc.name, args)
+            trace.append({"tool": fc.name, "args": args, "result": out[:500]})
+            parts.append(types.Part.from_function_response(name=fc.name, response={"result": out}))
+        contents.append(types.Content(role="user", parts=parts))
+    else:
+        reply = "(stopped after max steps; say 'continue' to resume)"
+
+    db.q("insert into gtm.chat_messages (tenant_id, role, content, tools) values (%s,'assistant',%s,%s)",
+         (tenant_id, reply, json.dumps(trace, default=str)))
+    return {"reply": reply, "tools": trace}

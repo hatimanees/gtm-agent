@@ -1,0 +1,445 @@
+"""Outreach engine. Each prospect is worked individually toward its objective: the agent is woken (new prospect,
+scheduled check-in, reply, accepted invite), sees everything so far, takes ONE step and decides when to look again.
+Hard safety rails (send window, daily caps, spacing, touch limit) live in code, not in the prompt."""
+import csv
+import datetime as dt
+import io
+import json
+import os
+import random
+import re
+import threading
+from zoneinfo import ZoneInfo
+
+from google.genai import types
+from psycopg import sql
+from psycopg.types.json import Jsonb
+
+import db
+import tools
+import unipile
+from agent import MODEL, client
+
+TZ = ZoneInfo(os.environ.get("SEND_TZ", "Asia/Kolkata"))
+SEND_HOURS = (9, 19)                     # local time, Mon-Fri
+CAPS = {"linkedin_invite": 20, "linkedin": 40, "email": 40}  # per day, per sender account
+MIN_GAP = dt.timedelta(hours=2)          # never two unanswered sends to one person closer than this
+MAX_UNANSWERED = 7                       # hard stop on outbound touches without a reply
+SYNC_EVERY = dt.timedelta(hours=3)       # backstop poll; webhooks are the fast path
+ACTIVE = ("new", "active", "engaged")
+TERMINAL = ("meeting", "not_interested", "do_not_contact", "completed", "error")
+BOOKING_LINK = os.environ.get("BOOKING_LINK", "")
+
+
+def _now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _ts(s: str) -> dt.datetime:
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def _get(pid):
+    return db.q("select * from gtm.prospects where id=%s", (pid,))[0]
+
+
+def _set(pid, **kv):
+    cols = sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(k)) for k in kv)
+    vals = [Jsonb(v) if isinstance(v, (dict, list)) else v for v in kv.values()]
+    db.q(sql.SQL("update gtm.prospects set {}, updated_at = now() where id = %s").format(cols), [*vals, pid])
+
+
+def _touch(p, channel, direction, body, subject=None, external_id=None, at=None) -> bool:
+    """Append to the timeline; False if this external_id was already recorded (dedupes webhook + poll)."""
+    return bool(db.q("insert into gtm.touches (tenant_id, prospect_id, channel, direction, subject, body, external_id, created_at) "
+                     "values (%s,%s,%s,%s,%s,%s,%s,coalesce(%s, now())) on conflict do nothing returning id",
+                     (p["tenant_id"], p["id"], channel, direction, subject, body, external_id, at)))
+
+
+# ---------------------------------------------------------------- import
+
+ALIASES = {
+    "name": ["name", "full name", "contact name", "contact", "prospect"],
+    "first_name": ["first name", "firstname", "first"], "last_name": ["last name", "lastname", "surname", "last"],
+    "email": ["email", "email address", "work email", "e mail", "mail"],
+    "linkedin_url": ["linkedin", "linkedin url", "linkedin profile", "linkedin profile url", "profile url", "li url"],
+    "company": ["company", "company name", "organization", "organisation", "account", "account name"],
+    "title": ["title", "job title", "designation", "position", "role"],
+    "objective": ["objective", "goal"],
+}
+_KEY = {alias: key for key, aliases in ALIASES.items() for alias in aliases}
+
+
+def _norm(h) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(h or "").lower()).strip()
+
+
+def parse_sheet(filename: str, data: bytes) -> list[dict]:
+    name = filename.lower()
+    if name.endswith((".xlsx", ".xlsm")):
+        import openpyxl
+        rows = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True).active.iter_rows(values_only=True)
+        header = [str(h or "").strip() for h in next(rows, [])]
+        return [dict(zip(header, r)) for r in rows if any(c not in (None, "") for c in r)]
+    if name.endswith(".csv") or not name.endswith((".xls",)):
+        return list(csv.DictReader(io.StringIO(data.decode("utf-8-sig", errors="replace"))))
+    raise ValueError("old .xls not supported; save as .xlsx or .csv")
+
+
+def map_row(raw: dict) -> dict:
+    raw = {str(k).strip(): ("" if v is None else str(v).strip()) for k, v in raw.items() if k}
+    f = {}
+    for k, v in raw.items():
+        key = _KEY.get(_norm(k))
+        if key and v and key not in f:
+            f[key] = v
+    pub = unipile.li_public_id(f.get("linkedin_url", ""))
+    email = f.get("email", "").lower()
+    return {"name": f.get("name") or " ".join(filter(None, [f.get("first_name"), f.get("last_name")])) or None,
+            "company": f.get("company"), "title": f.get("title"),
+            "email": email if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) else None,
+            "linkedin_url": f"https://www.linkedin.com/in/{pub}" if pub else None,
+            "objective": f.get("objective"), "data": raw}
+
+
+def import_prospects(tenant_id: str, filename: str, data: bytes, objective: str) -> dict:
+    added, dupes, skipped = 0, 0, []
+    for i, raw in enumerate(parse_sheet(filename, data), start=2):
+        r = map_row(raw)
+        if not (r["email"] or r["linkedin_url"]):
+            skipped.append(f"row {i}: no valid email or LinkedIn /in/ URL")
+            continue
+        ins = db.q("insert into gtm.prospects (tenant_id, name, company, title, email, linkedin_url, data, objective) "
+                   "values (%s,%s,%s,%s,%s,%s,%s,%s) on conflict do nothing returning id",
+                   (tenant_id, r["name"], r["company"], r["title"], r["email"], r["linkedin_url"], Jsonb(r["data"]),
+                    r["objective"] or objective))
+        added, dupes = added + bool(ins), dupes + (not ins)
+    return {"added": added, "duplicates": dupes, "skipped": skipped}
+
+
+# ---------------------------------------------------------------- research + sync
+
+def _trim_profile(prof: dict) -> dict:
+    drop = re.compile(r"picture|token|urn|cover|background", re.I)
+    clean = lambda x: ({k: clean(v) for k, v in x.items() if not drop.search(k)} if isinstance(x, dict)
+                       else [clean(v) for v in x[:8]] if isinstance(x, list) else x)
+    return clean(prof)  # size is capped where it enters the prompt
+
+
+def research(p):
+    r, upd = {}, {}
+    pub = unipile.li_public_id(p["linkedin_url"] or "")
+    if pub:
+        prof = unipile.li_profile(pub)
+        dist = (prof.get("specifics") or {}).get("network_distance")
+        upd.update(li_id=prof["id"], li_state="connected" if dist == "FIRST_DEGREE" else "not_connected")
+        upd["name"] = p["name"] or prof.get("display_name")
+        r["linkedin"] = _trim_profile(prof)
+    if p["company"]:
+        try:
+            r["company_news"] = [{k: x.get(k) for k in ("title", "published", "url")} | {"text": (x.get("text") or "")[:600]}
+                                 for x in tools.web_search(f"{p['company']} company news", 4, "news")]
+        except Exception as e:  # research is best effort
+            r["company_news_error"] = str(e)[:200]
+    _set(p["id"], research=r, **upd)
+
+
+def _strip_quote(t: str) -> str:
+    t = re.split(r"\n[^\n]{0,10}On [^\n]{0,200}\n?[^\n]{0,200}wrote:|\n-{2,} ?Original Message|\nFrom: ", "\n" + (t or ""), maxsplit=1)[0]
+    return "\n".join(l for l in t.splitlines() if not l.startswith(">")).strip()
+
+
+def sync(p, pending: set | None = None) -> list[str]:
+    """Pull the truth from Unipile into the timeline. Returns reasons to wake the agent."""
+    wake = []
+    if p["li_state"] == "invite_pending":
+        pending = unipile.li_pending_ids() if pending is None else pending
+        if p["li_id"] not in pending:
+            dist = (unipile.li_profile(p["li_id"]).get("specifics") or {}).get("network_distance")
+            p["li_state"] = "connected" if dist == "FIRST_DEGREE" else "invite_declined"
+            _set(p["id"], li_state=p["li_state"])
+            if p["li_state"] == "connected" and _touch(p, "event", "event", "Accepted the LinkedIn connection request", external_id="li-accepted"):
+                wake.append("they accepted your LinkedIn connection request")
+    if p["li_state"] == "connected":
+        chat = p["li_chat_id"] or unipile.li_chat_for(p["li_id"])
+        if chat:
+            if chat != p["li_chat_id"]:
+                _set(p["id"], li_chat_id=chat)
+            for m in reversed(unipile.li_messages(chat)):
+                if m.get("is_hidden") or m.get("is_deleted"):
+                    continue
+                mine = m["is_sender"]
+                new = _touch(p, "linkedin", "out" if mine else "in", m.get("text") or "(attachment)", external_id=m["id"], at=m["timestamp"])
+                if new and not mine and _ts(m["timestamp"]) > p["created_at"]:
+                    wake.append("new LinkedIn message from them")
+    first_email = db.q("select min(created_at) t from gtm.touches where prospect_id=%s and channel='email' and direction='out'", (p["id"],))[0]["t"]
+    if p["email"] and first_email:
+        after = first_email.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        for e in sorted(unipile.emails_from(p["email"], after), key=lambda e: e.get("date") or ""):
+            if _touch(p, "email", "in", _strip_quote(e.get("body_plain") or e.get("snippet")), e.get("subject"), e["id"], e.get("date")):
+                wake.append("new email reply from them")
+            _set(p["id"], last_email_id=e["id"])
+    _set(p["id"], last_synced_at=_now())
+    return list(dict.fromkeys(wake))
+
+
+# ---------------------------------------------------------------- the agent's step
+
+SYSTEM = """You are {sender}, personally doing outbound for {company}. You are working ONE prospect toward an objective.
+Each time you are woken you see everything so far, choose exactly ONE next move, and decide when to look again.
+You are not running a fixed sequence: you adapt to this person, like a sharp human SDR who keeps their own follow-up reminders.
+
+How you work:
+- First touch: open with something specific to them (role, company, a recent event from research). One idea, one soft ask.
+  No links or attachments in a first touch. Emails 50-90 words, LinkedIn DMs under 60 words.
+- LinkedIn: if not connected you can only send a connection request. Usually send it with NO note (empty text); add a note
+  (max 200 chars) only with a genuinely specific reason. Once connected (or already 1st degree), DMs are allowed. When someone
+  accepts, a short, natural DM within a day is good.
+- Use the channels you have. Don't hit both channels on the same day unless one is just a connection request. A typical shape is
+  connect + email day 1, DM after acceptance, a follow-up with a new angle on day 3-4, a nudge on the other channel around day 7,
+  a short break-up note around day 12-14 - but adapt to what happens.
+- Every follow-up adds something new: a proof point, an insight, a sharper question. Never "just following up", "bumping this",
+  "circling back", "hope this finds you well".
+- Style: plain and conversational, like a busy founder typing. No buzzwords, no exclamation marks, no em dashes, no emojis,
+  no markdown. Email subjects 2-5 words, lowercase. Sign emails with your first name only. Never say you are an AI.
+- Replies: answer on the channel they used and stop the other channel. Use only facts from the company context. If they ask
+  something it doesn't cover (pricing details, contracts, security, custom terms), send a short holding reply and flag 'action'.
+  Interested: propose a quick call {booking}; status engaged. They confirm a time or book: status meeting, flag 'done'.
+  Not now / not interested: one gracious close, status not_interested, flag 'info'. Stop / unsubscribe / hostile: action none,
+  status do_not_contact, flag 'info'.
+- Objective achieved: flag 'done'. Reasonable sequence exhausted with no response: send a short break-up note, then on the next
+  check-in set status completed and flag 'done' with a one-line summary.
+- Use action none to wait (e.g. invite pending: check back in 2-3 days; still pending after ~7 days: continue on email only).
+- Never invent facts about the prospect. Flag 'action' whenever a human should step in; don't flag routine sends.
+- Times below are in {tz}. Pick next_check_in_hours so follow-ups land on working days at plausible times."""
+
+
+def _company_context(tid) -> str:
+    one = lambda s: db.q(s, (tid,))
+    return json.dumps({
+        "company": one("select name, one_liner, product, pricing, value_props, proof_points from gtm.company_profiles where tenant_id=%s"),
+        "icps": one("select name, firmographics, buying_triggers from gtm.icps where tenant_id=%s and status<>'archived'"),
+        "personas": one("select name, titles, pains, goals, objections from gtm.personas where tenant_id=%s"),
+        "strategy": one("select name, motion, messaging_pillars, constraints from gtm.strategies where tenant_id=%s and status<>'archived'"),
+        "asset_proof": one("select filename, extracted from gtm.assets where tenant_id=%s and score >= 50"),
+        "knowledge": one("select topic, content from gtm.knowledge where tenant_id=%s order by created_at desc limit 20"),
+    }, default=str)[:30000]
+
+
+def _timeline(p) -> tuple[str, list[dict]]:
+    ts = db.q("select * from gtm.touches where prospect_id=%s order by created_at, id", (p["id"],))
+    who = {"out": "YOU", "in": "THEM", "event": "EVENT"}
+    lines = [f"[{t['created_at'].astimezone(TZ):%a %d %b %H:%M}] {('YOUR NOTE' if t['channel'] == 'agent' else who[t['direction']])}"
+             f" via {t['channel']}{' | subject: ' + t['subject'] if t['subject'] else ''}: {t['body']}" for t in ts]
+    return "\n".join(lines[-60:]) or "(nothing yet)", ts
+
+
+def _allowed(p, ts) -> tuple[list[str], list[str]]:
+    """Actions the code permits right now, plus the reasons others are blocked (shown to the agent)."""
+    today = dt.datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    used = {r["channel"]: r["n"] for r in db.q(
+        "select channel, count(*) n from gtm.touches where direction='out' and created_at >= %s group by channel", (today,))}
+    last_in = max((t["created_at"] for t in ts if t["direction"] == "in"), default=None)
+    outs = [t for t in ts if t["direction"] == "out" and (last_in is None or t["created_at"] > last_in)]
+    notes = []
+    if len(outs) >= MAX_UNANSWERED:
+        return [], [f"{len(outs)} unanswered touches: no more sends; wrap up (completed + flag done)"]
+    if outs and _now() - outs[-1]["created_at"] < MIN_GAP:
+        return [], ["you sent something under 2h ago with no reply since; wait"]
+    can = []
+    for action, ok in [("linkedin_invite", p["li_id"] and p["li_state"] == "not_connected"),
+                       ("linkedin", p["li_id"] and p["li_state"] == "connected"),
+                       ("email", bool(p["email"]))]:
+        if ok and used.get(action, 0) < CAPS[action]:
+            can.append(action)
+        elif ok:
+            notes.append(f"{action} daily cap reached; available again tomorrow")
+    return can, notes
+
+
+def _decide(p, reason, ts_text, can, notes) -> dict:
+    accts = unipile.accounts()
+    sender = os.environ.get("SENDER_NAME") or accts.get("linkedin", {}).get("name") or "the founder"
+    company = (db.q("select name from gtm.company_profiles where tenant_id=%s", (p["tenant_id"],)) or [{"name": "our company"}])[0]["name"]
+    schema = {"type": "object", "required": ["reasoning", "action", "status", "next_check_in_hours", "plan", "flag_level"],
+              "properties": {
+                  "reasoning": {"type": "string", "description": "2-4 sentences: where this prospect stands and why this move"},
+                  "action": {"type": "string", "enum": can + ["none"]},
+                  "subject": {"type": "string", "description": "subject for a NEW email thread (ignored when replying in an existing thread)"},
+                  "text": {"type": "string", "description": "exact text to send, plain text. Empty for a connection request without a note."},
+                  "status": {"type": "string", "enum": ["active", "engaged", "meeting", "not_interested", "do_not_contact", "completed"]},
+                  "next_check_in_hours": {"type": "number", "description": "when to wake and reconsider if nothing new happens"},
+                  "plan": {"type": "string", "description": "your follow-up reminder: what you'll do at the next check-in and under what condition"},
+                  "flag_level": {"type": "string", "enum": ["none", "info", "action", "done"]},
+                  "flag_reason": {"type": "string", "description": "one or two sentences for the human, if flagging"}}}
+    state = {"status": p["status"], "linkedin": p["li_state"] or "no LinkedIn URL", "email": p["email"] or "no email",
+             "email_thread_open": bool(p["last_email_id"]), "your_previous_plan": p["plan"],
+             "actions_allowed_now": can or ["none"], "blocked": notes}
+    prompt = (f"NOW: {dt.datetime.now(TZ):%A %d %b %Y %H:%M} ({TZ.key})\nWOKEN BECAUSE: {reason}\n\nOBJECTIVE: {p['objective']}\n\n"
+              f"PROSPECT: {json.dumps({k: p[k] for k in ('name', 'title', 'company', 'data')}, default=str)}\n"
+              f"RESEARCH: {json.dumps(p['research'], default=str)[:10000]}\n\nSTATE: {json.dumps(state, default=str)}\n\n"
+              f"TIMELINE (oldest first):\n{ts_text}\n\nCOMPANY CONTEXT: {_company_context(p['tenant_id'])}")
+    system = SYSTEM.format(sender=sender, company=company, tz=TZ.key,
+                           booking=f"and share the booking link {BOOKING_LINK}" if BOOKING_LINK else "(ask for two times that suit them)")
+    resp = client.models.generate_content(model=MODEL, contents=prompt, config=types.GenerateContentConfig(
+        system_instruction=system, response_mime_type="application/json", response_json_schema=schema))
+    return json.loads(resp.text)
+
+
+def _execute(p, d):
+    a, text = d["action"], (d.get("text") or "").strip()
+    if a == "linkedin_invite":
+        note = text if len(text) <= 200 else ""
+        r = unipile.li_invite(p["li_id"], note)
+        _set(p["id"], li_state="invite_pending")
+        _touch(p, "linkedin_invite", "out", note or "(connection request, no note)", external_id=r.get("id"))
+    elif a == "linkedin":
+        if not text:
+            raise ValueError("agent chose linkedin with empty text")
+        chat, mid = unipile.li_send(text, p["li_chat_id"], p["li_id"])
+        _set(p["id"], li_chat_id=chat)
+        _touch(p, "linkedin", "out", text, external_id=mid)
+    elif a == "email":
+        if not text:
+            raise ValueError("agent chose email with empty text")
+        in_thread = p["last_email_id"] and p["email_subject"]
+        subject = "Re: " + re.sub(r"^(re:\s*)+", "", p["email_subject"], flags=re.I) if in_thread else (d.get("subject") or "quick question")
+        eid = unipile.send_email(p["email"], p["name"], subject, text, p["last_email_id"] if in_thread else None)
+        _set(p["id"], last_email_id=eid or p["last_email_id"], email_subject=p["email_subject"] or subject)
+        _touch(p, "email", "out", text, subject, eid or None)
+
+
+def _notify(p, level, reason):
+    to = os.environ.get("NOTIFY_EMAIL")
+    if to and level in ("action", "done"):
+        try:
+            url = os.environ.get("PUBLIC_URL", "")
+            unipile.send_email(to, None, f"[outreach] {level}: {p['name'] or p['email']}", f"{reason}\n\n{url}/#p={p['id']}")
+        except Exception:
+            pass  # a failed notification must not fail the step; the flag is still on the dashboard
+
+
+def _open_at(t: dt.datetime) -> dt.datetime:
+    """t itself if inside the sending window, else the next time the window opens."""
+    local = t.astimezone(TZ)
+    for _ in range(8):
+        if local.weekday() < 5 and SEND_HOURS[0] <= local.hour < SEND_HOURS[1]:
+            return local
+        nine = local.replace(hour=SEND_HOURS[0], minute=0, second=0, microsecond=0)
+        local = nine if local.weekday() < 5 and local.hour < SEND_HOURS[0] else nine + dt.timedelta(days=1)
+    return local
+
+
+def step(pid, reason: str, anytime: bool = False):
+    if not db.q("update gtm.prospects set locked_until = now() + interval '5 minutes' where id=%s "
+                "and (locked_until is null or locked_until < now()) returning id", (pid,)):
+        return  # someone else is already working this prospect
+    p = None
+    try:
+        p = _get(pid)
+        if p["paused"] or p["status"] == "do_not_contact":
+            return
+        if p["research"] is None:
+            research(p)
+            sync(_get(pid))  # pulls any existing LinkedIn conversation in as context
+            p = _get(pid)
+        now = _now()
+        opens = _open_at(now)
+        if opens > now and not anytime:  # like a human: act when the working day starts, not at 2am
+            _set(pid, next_action_at=opens + dt.timedelta(minutes=random.randint(5, 50)))
+            return
+        ts_text, ts = _timeline(p)
+        can, notes = _allowed(p, ts)
+        d = _decide(p, reason, ts_text, can, notes)
+        if d["action"] not in can:
+            d["action"] = "none"
+        if d["action"] != "none":
+            _execute(_get(pid), d)
+        status = d["status"]
+        hours = min(max(float(d.get("next_check_in_hours") or 24), 0.5), 24 * 21)
+        upd = {"status": status, "plan": d["plan"],
+               "next_action_at": None if status in TERMINAL else now + dt.timedelta(hours=hours, minutes=random.randint(0, 40))}
+        if d.get("flag_level", "none") != "none":
+            upd.update(flag_level=d["flag_level"], flag_reason=d.get("flag_reason") or d["plan"])
+            _notify(p, d["flag_level"], upd["flag_reason"])
+        _set(pid, **upd)
+        _touch(p, "agent", "event", f"{d['reasoning']}\nAction: {d['action']}. Next: {d['plan']}")
+    except Exception as e:
+        msg = f"{type(e).__name__}: {e}"[:600]
+        _set(pid, flag_level="action", flag_reason=f"Agent hit an error: {msg}", next_action_at=_now() + dt.timedelta(hours=6))
+        if p:
+            _touch(p, "agent", "event", f"Error: {msg}")
+    finally:
+        _set(pid, locked_until=None)
+
+
+# ---------------------------------------------------------------- triggers
+
+def _sync_then_step(p, pending=None):
+    try:
+        wake = sync(p, pending)
+    except Exception as e:
+        _set(p["id"], last_synced_at=_now(), flag_level="action", flag_reason=f"Sync failed: {e}"[:600])
+        return
+    if wake and not p["paused"] and p["status"] != "do_not_contact":
+        step(p["id"], "; ".join(wake))
+
+
+_tick_lock = threading.Lock()
+
+
+def tick() -> dict:
+    if not _tick_lock.acquire(blocking=False):
+        return {"skipped": "tick already running"}
+    try:
+        live = "not paused and status not in ('do_not_contact','error') and research is not null"
+        pend = db.q(f"select * from gtm.prospects where li_state='invite_pending' and {live}")
+        if pend:
+            ids = unipile.li_pending_ids()
+            for p in pend:
+                if p["li_id"] not in ids:
+                    _sync_then_step(p, ids)
+        stale = db.q(f"select * from gtm.prospects where {live} and created_at > now() - interval '60 days' "
+                     "and (last_synced_at is null or last_synced_at < %s) order by last_synced_at nulls first limit 20",
+                     (_now() - SYNC_EVERY,))
+        for p in stale:
+            _sync_then_step(p)
+        due = db.q("select id, status from gtm.prospects where not paused and status in ('new','active','engaged') "
+                   "and next_action_at <= now() order by next_action_at limit 10")
+        for r in due:
+            step(r["id"], "new prospect: research is done, plan and make the first move" if r["status"] == "new"
+                 else "scheduled check-in: your own follow-up reminder fired")
+        return {"invites_checked": len(pend), "synced": len(stale), "stepped": len(due)}
+    finally:
+        _tick_lock.release()
+
+
+def on_webhook(payload: dict):
+    """Unipile event: find the prospects it mentions, then sync (the API, not the payload, is the source of truth)."""
+    raw = json.dumps(payload)
+    strs = set(re.findall(r'"([^"\\]{3,300})"', raw))
+    lower = [s.lower() for s in strs]
+    ps = db.q("select * from gtm.prospects where status <> 'do_not_contact' and "
+              "(lower(email) = any(%s) or li_id = any(%s) or li_chat_id = any(%s))", (lower, list(strs), list(strs)))
+    for p in ps:
+        if "email.new.bounce" in raw and p["email"] and p["email"].lower() in raw.lower():
+            _set(p["id"], email=None, flag_level="action", flag_reason=f"Email to {p['email']} bounced; removed it. LinkedIn only from now.")
+            _touch(p, "event", "event", f"Email bounced ({p['email']})")
+            continue
+        _sync_then_step(p)
+    return len(ps)
+
+
+if __name__ == "__main__":  # self-checks for the pure logic, no network
+    r = map_row({"Full Name": "Ada L", "Work Email": "ADA@x.io", "LinkedIn Profile": "https://linkedin.com/in/ada-l/", "Notes": "met at summit"})
+    assert r["email"] == "ada@x.io" and r["linkedin_url"] == "https://www.linkedin.com/in/ada-l" and r["data"]["Notes"] == "met at summit"
+    assert map_row({"email": "nope"})["email"] is None
+    assert map_row({"First Name": "A", "Last Name": "B"})["name"] == "A B"
+    sat = dt.datetime(2026, 12, 12, 10, 0, tzinfo=TZ)  # Saturday
+    assert _open_at(sat).weekday() == 0 and _open_at(sat).hour == 9
+    wed_night = dt.datetime(2026, 12, 9, 22, 0, tzinfo=TZ)
+    assert _open_at(wed_night) == dt.datetime(2026, 12, 10, 9, 0, tzinfo=TZ)
+    tue_noon = dt.datetime(2026, 12, 8, 12, 0, tzinfo=TZ)
+    assert _open_at(tue_noon) == tue_noon
+    assert _strip_quote("sounds good\n\nOn Tue, 8 Dec, Hatim <h@x.io> wrote:\n> hi") == "sounds good"
+    print("outreach self-check ok")

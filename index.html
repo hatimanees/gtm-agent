@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GTM Agent</title>
+<style>
+  :root{--bg:#0d1117;--panel:#151b23;--panel2:#1b232e;--line:#2a3441;--text:#e6edf3;--muted:#8b98a8;--accent:#6ea8fe;--good:#3fb950;--warn:#d29922;--bad:#f85149}
+  @media (prefers-color-scheme:light){:root{--bg:#f6f8fa;--panel:#fff;--panel2:#f0f3f6;--line:#d8dee4;--text:#1f2328;--muted:#59636e;--accent:#0969da;--good:#1a7f37;--warn:#9a6700;--bad:#cf222e}}
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);height:100vh;display:flex;flex-direction:column}
+  header{display:flex;gap:10px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  header h1{font-size:16px;margin:0 12px 0 0}
+  select,input,button,textarea{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+  button{cursor:pointer} button:hover{border-color:var(--accent)} button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.5;cursor:wait}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  nav{display:flex;gap:4px;margin-left:auto}
+  nav button[aria-selected=true]{border-color:var(--accent);color:var(--accent)}
+  main{flex:1;overflow:hidden;display:flex}
+  section{flex:1;display:none;overflow:auto;padding:16px;max-width:1000px;margin:0 auto;width:100%}
+  section.on{display:flex;flex-direction:column}
+  #log{flex:1;overflow:auto;display:flex;flex-direction:column;gap:10px;padding-bottom:10px}
+  .msg{padding:10px 12px;border-radius:10px;white-space:pre-wrap;max-width:85%;border:1px solid var(--line)}
+  .user{align-self:flex-end;background:color-mix(in srgb,var(--accent) 18%,var(--panel))}
+  .assistant{align-self:flex-start;background:var(--panel)}
+  details{font-size:12px;color:var(--muted);margin-top:6px} details pre{white-space:pre-wrap;word-break:break-word;margin:4px 0}
+  form.send{display:flex;gap:8px} form.send textarea{flex:1;resize:vertical;min-height:44px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .pill{font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--line)}
+  .p1{color:var(--bad);border-color:var(--bad)} .p2{color:var(--warn);border-color:var(--warn)} .p3{color:var(--muted)}
+  .uploaded{color:var(--good);border-color:var(--good)}
+  .muted{color:var(--muted)} h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+  .score{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
+  pre.json{white-space:pre-wrap;word-break:break-word;font-size:12px;margin:0}
+  .empty{color:var(--muted);text-align:center;margin-top:40px}
+  #outreach{max-width:1300px}
+  table{width:100%;border-collapse:collapse;font-size:13px} th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--muted);font-weight:500;font-size:12px} tbody tr{cursor:pointer} tbody tr:hover{background:var(--panel2)}
+  .s-new,.s-active{color:var(--accent);border-color:var(--accent)} .s-engaged,.s-meeting{color:var(--good);border-color:var(--good)}
+  .s-not_interested,.s-completed{color:var(--muted)} .s-do_not_contact,.s-error{color:var(--bad);border-color:var(--bad)}
+  .f-action{color:var(--bad);border-color:var(--bad)} .f-done{color:var(--good);border-color:var(--good)} .f-info{color:var(--warn);border-color:var(--warn)}
+  .badge{background:var(--bad);color:#fff;border-radius:999px;padding:0 6px;font-size:11px;margin-left:4px}
+  .stats{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px} .stats .card{margin:0;padding:8px 12px;min-width:90px}
+  .stats b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
+  dialog{width:min(820px,95vw);max-height:90vh;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:16px}
+  dialog::backdrop{background:#0008}
+  .tl{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+  .t{border:1px solid var(--line);border-radius:8px;padding:8px 10px;white-space:pre-wrap;max-width:88%}
+  .t.out{align-self:flex-end;background:color-mix(in srgb,var(--accent) 14%,var(--panel))} .t.in{align-self:flex-start;background:var(--panel);border-color:var(--good)}
+  .t.event{align-self:center;max-width:100%;font-size:12px;color:var(--muted);background:var(--panel2)}
+  .t small{display:block;color:var(--muted);font-size:11px;margin-bottom:2px}
+</style>
+</head>
+<body>
+<header>
+  <h1>GTM Agent</h1>
+  <label for="tenant" class="muted">Company</label>
+  <select id="tenant"></select>
+  <button id="newTenant">+ New company</button>
+  <nav role="tablist">
+    <button role="tab" data-tab="chat" aria-selected="true">Chat</button>
+    <button role="tab" data-tab="assets" aria-selected="false">Assets</button>
+    <button role="tab" data-tab="outreach" aria-selected="false">Outreach<span id="flagBadge"></span></button>
+    <button role="tab" data-tab="data" aria-selected="false">Data</button>
+  </nav>
+</header>
+<main>
+  <section id="chat" class="on">
+    <div id="log" aria-live="polite"></div>
+    <form class="send" id="sendForm">
+      <textarea id="input" placeholder="e.g. Research our company and build the ICP and GTM strategy" aria-label="Message"></textarea>
+      <button class="primary" id="sendBtn">Send</button>
+    </form>
+  </section>
+  <section id="assets">
+    <h2>Assets the agent needs</h2><div id="requests"></div>
+    <h2>Upload any other asset</h2>
+    <div class="card row"><input type="file" id="freeFile" aria-label="Upload asset"><button id="freeUpload">Upload &amp; evaluate</button></div>
+    <h2>Uploaded &amp; evaluated</h2><div id="assetList"></div>
+  </section>
+  <section id="outreach">
+    <div class="card">
+      <div class="row"><b>Add prospects</b><span class="muted">CSV or Excel. Any columns; it looks for name, email, LinkedIn URL, company, title (an "objective" column overrides per row).</span></div>
+      <div class="row" style="margin-top:8px">
+        <input type="file" id="sheet" accept=".csv,.xlsx,.xlsm" aria-label="Prospect sheet">
+        <input id="objective" style="flex:1;min-width:260px" aria-label="Objective" value="Book a 15-minute intro call">
+        <button class="primary" id="sheetUpload">Upload &amp; start</button>
+      </div>
+      <div id="importResult" class="muted"></div>
+    </div>
+    <div class="stats" id="stats"></div>
+    <table><thead><tr><th>Prospect</th><th>Status</th><th>Flag</th><th>LinkedIn</th><th>Sent / replies</th><th>Next check-in &amp; plan</th></tr></thead>
+      <tbody id="prospects"></tbody></table>
+  </section>
+  <section id="data"><div id="dataView"></div></section>
+</main>
+<dialog id="pd"><div class="row"><h3 id="pdName" style="margin:0"></h3><span id="pdBtns" style="margin-left:auto" class="row"></span><button id="pdClose" aria-label="Close">✕</button></div><div id="pdBody"></div></dialog>
+<script>
+const $ = id => document.getElementById(id);
+const api = async (path, opts={}) => { const r = await fetch(path, opts); if(!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.statusText); return r.json(); };
+const json = (p, body) => api(p, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let tid = localStorage.tid, tab = "chat";
+
+async function loadTenants(){
+  const ts = await api("/api/tenants");
+  $("tenant").innerHTML = ts.map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join("") || `<option value="">(none yet)</option>`;
+  if(!ts.find(t=>t.id===tid)) tid = ts[0]?.id;
+  if(tid) $("tenant").value = tid;
+  refresh();
+}
+$("tenant").onchange = e => { tid = localStorage.tid = e.target.value; refresh(); };
+$("newTenant").onclick = async () => {
+  const name = prompt("Company name"); if(!name) return;
+  const website = prompt("Website (optional)", "https://");
+  const t = await json("/api/tenants", {name, website: website && website !== "https://" ? website : null});
+  tid = localStorage.tid = t.id; await loadTenants();
+  $("input").value = `Our company is ${name}${t.website ? " ("+t.website+")" : ""}. Research us and build the ICP, GTM strategy and the list of assets you need.`;
+};
+document.querySelectorAll("[role=tab]").forEach(b => b.onclick = () => {
+  tab = b.dataset.tab;
+  document.querySelectorAll("[role=tab]").forEach(x => x.setAttribute("aria-selected", x===b));
+  document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id===tab));
+  refresh();
+});
+
+function renderMsg(m){
+  const d = document.createElement("div"); d.className = "msg " + m.role; d.textContent = m.content;
+  if(m.tools?.length){
+    const det = document.createElement("details");
+    det.innerHTML = `<summary>${m.tools.length} tool call(s)</summary>` + m.tools.map(t=>`<pre><b>${esc(t.tool)}</b> ${esc(JSON.stringify(t.args))}\n→ ${esc(t.result)}</pre>`).join("");
+    d.appendChild(det);
+  }
+  $("log").appendChild(d); $("log").scrollTop = 1e9;
+}
+async function refresh(){
+  if(!tid){ $("log").innerHTML = `<p class="empty">Create a company to start.</p>`; return; }
+  if(tab==="chat"){ $("log").innerHTML=""; (await api(`/api/tenants/${tid}/chat`)).forEach(renderMsg); }
+  if(tab==="assets") renderAssets(await api(`/api/tenants/${tid}/data`));
+  if(tab==="data") renderData(await api(`/api/tenants/${tid}/data`));
+  if(tab==="outreach") renderProspects(await api(`/api/tenants/${tid}/prospects`));
+}
+$("sendForm").onsubmit = async e => {
+  e.preventDefault(); const text = $("input").value.trim(); if(!text || !tid) return;
+  renderMsg({role:"user", content:text}); $("input").value = ""; $("sendBtn").disabled = true;
+  const wait = document.createElement("div"); wait.className="msg assistant muted"; wait.textContent="Working… (research runs can take a few minutes)"; $("log").appendChild(wait);
+  try { await json(`/api/tenants/${tid}/chat`, {message:text}); wait.remove(); refresh(); }
+  catch(err){ wait.remove(); renderMsg({role:"assistant", content:"Error: "+err.message}); }
+  finally { $("sendBtn").disabled = false; }
+};
+$("input").onkeydown = e => { if(e.key==="Enter" && !e.shiftKey){ e.preventDefault(); $("sendForm").requestSubmit(); } };
+
+async function upload(file, requestId, btn){
+  if(!file) return; const fd = new FormData(); fd.append("file", file); if(requestId) fd.append("request_id", requestId);
+  btn.disabled = true; btn.textContent = "Evaluating…";
+  try { await api(`/api/tenants/${tid}/assets`, {method:"POST", body:fd}); } catch(err){ alert(err.message); }
+  refresh();
+}
+$("freeUpload").onclick = e => upload($("freeFile").files[0], null, e.target);
+function renderAssets(d){
+  const reqs = [...d.asset_requests].sort((a,b)=>a.priority-b.priority);
+  $("requests").innerHTML = reqs.length ? reqs.map(r=>`<div class="card"><div class="row">
+      <b>${esc(r.name)}</b><span class="pill p${r.priority}">P${r.priority}</span><span class="pill ${r.status}">${esc(r.status)}</span>
+      <span class="muted">${esc(r.asset_type)}</span>
+      <span style="margin-left:auto"><input type="file" id="f-${r.id}" aria-label="File for ${esc(r.name)}"><button data-req="${r.id}">Upload</button></span></div>
+      <div class="muted">${esc(r.why)}</div></div>`).join("") : `<p class="muted">None yet. Ask the agent in Chat to build the strategy, and it will list the assets it needs.</p>`;
+  $("requests").querySelectorAll("button[data-req]").forEach(b => b.onclick = () => upload($("f-"+b.dataset.req).files[0], b.dataset.req, b));
+  $("assetList").innerHTML = d.assets.map(a=>{ const ev=a.evaluation||{}; return `<div class="card"><div class="row"><span class="score">${a.score ?? "–"}</span><b>${esc(a.filename)}</b><span class="muted">${esc(ev.asset_type)}</span></div>
+    <p>${esc(ev.summary)}</p>
+    <details><summary>Strengths, gaps, suggested edits, extracted proof</summary><pre class="json">${esc(JSON.stringify({strengths:ev.strengths,gaps:ev.gaps,suggested_edits:ev.suggested_edits,best_used_for:ev.best_used_for,extracted:a.extracted},null,2))}</pre></details></div>`}).join("") || `<p class="muted">Nothing uploaded yet.</p>`;
+}
+function renderData(d){
+  $("dataView").innerHTML = Object.entries(d).map(([t,rows])=>`<div class="card"><h2>${t} (${rows.length})</h2>${rows.length?`<pre class="json">${esc(JSON.stringify(rows,null,2))}</pre>`:'<span class="muted">empty</span>'}</div>`).join("");
+}
+
+const fmt = t => t ? new Date(t).toLocaleString([], {weekday:"short", day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"}) : "–";
+let prospects = [];
+$("sheetUpload").onclick = async e => {
+  const f = $("sheet").files[0]; if(!f || !tid) return;
+  const fd = new FormData(); fd.append("file", f); fd.append("objective", $("objective").value);
+  e.target.disabled = true;
+  try { const r = await api(`/api/tenants/${tid}/prospects`, {method:"POST", body:fd});
+        $("importResult").textContent = `Added ${r.added}, ${r.duplicates} already there` + (r.skipped.length ? `, skipped: ${r.skipped.join("; ")}` : "") + ". The agent is starting on them now.";
+  } catch(err){ $("importResult").textContent = "Error: " + err.message; }
+  e.target.disabled = false; refresh();
+};
+function renderProspects(ps){
+  prospects = ps;
+  const by = s => ps.filter(p=>p.status===s).length, flags = ps.filter(p=>p.flag_level).length;
+  $("flagBadge").innerHTML = ps.some(p=>p.flag_level==="action") ? `<span class="badge">${ps.filter(p=>p.flag_level==="action").length}</span>` : "";
+  $("stats").innerHTML = [["Prospects",ps.length],["Working",by("new")+by("active")],["Replied",by("engaged")],["Meetings",by("meeting")],["Flags",flags],["Closed",by("completed")+by("not_interested")+by("do_not_contact")]]
+    .map(([k,v])=>`<div class="card"><b>${v}</b><span class="muted">${k}</span></div>`).join("");
+  $("prospects").innerHTML = ps.map(p=>`<tr data-id="${p.id}">
+    <td><b>${esc(p.name||p.email)}</b><div class="muted">${esc([p.title,p.company].filter(Boolean).join(" · "))}</div></td>
+    <td><span class="pill s-${p.status}">${esc(p.status)}</span>${p.paused?' <span class="pill">paused</span>':""}</td>
+    <td>${p.flag_level?`<span class="pill f-${p.flag_level}">${esc(p.flag_level)}</span><div>${esc(p.flag_reason)}</div>`:""}</td>
+    <td class="muted">${esc(p.li_state||"–")}</td>
+    <td>${p.sent} / ${p.replies}<div class="muted">${fmt(p.last_touch)}</div></td>
+    <td><div>${p.next_action_at && !p.paused ? fmt(p.next_action_at) : "–"}</div><div class="muted">${esc(p.plan||"")}</div></td></tr>`).join("")
+    || `<tr><td colspan="6" class="empty">No prospects yet. Upload a sheet above.</td></tr>`;
+  $("prospects").querySelectorAll("tr[data-id]").forEach(r => r.onclick = () => openProspect(r.dataset.id));
+}
+async function openProspect(id){
+  location.hash = "p=" + id;
+  const {prospect:p, touches} = await api(`/api/prospects/${id}`);
+  $("pdName").textContent = p.name || p.email;
+  const op = async o => { await json(`/api/prospects/${id}/op`, {op:o}); openProspect(id); refresh(); };
+  $("pdBtns").innerHTML = "";
+  [[p.paused?"resume":"pause", p.paused?"Resume":"Pause"],["run","Run now"],...(p.flag_level?[["resolve","Resolve flag"]]:[])].forEach(([o,l])=>{
+    const b = document.createElement("button"); b.textContent = l; b.onclick = () => op(o); $("pdBtns").appendChild(b); });
+  const label = {out:"You", in:"Them", event:""};
+  $("pdBody").innerHTML = `
+    <p class="muted">${esc([p.title,p.company,p.email,p.li_state&&("LinkedIn: "+p.li_state)].filter(Boolean).join(" · "))}${p.linkedin_url?` · <a href="${esc(p.linkedin_url)}" target="_blank" rel="noopener">profile</a>`:""}</p>
+    <p><b>Objective:</b> ${esc(p.objective)} · <span class="pill s-${p.status}">${esc(p.status)}</span></p>
+    ${p.flag_level?`<div class="card"><span class="pill f-${p.flag_level}">${esc(p.flag_level)}</span> ${esc(p.flag_reason)}</div>`:""}
+    <div class="card"><b>Next check-in ${p.paused?"(paused)":fmt(p.next_action_at)}</b><div>${esc(p.plan||"Not planned yet")}</div></div>
+    <div class="tl">${touches.map(t=>`<div class="t ${t.direction}"><small>${fmt(t.created_at)} · ${t.channel==="agent"?"agent note":esc(t.channel)} ${label[t.direction]?"· "+label[t.direction]:""}${t.subject?" · "+esc(t.subject):""}</small>${esc(t.body)}</div>`).join("") || '<p class="muted">No activity yet.</p>'}</div>`;
+  if(!$("pd").open) $("pd").showModal();
+}
+$("pdClose").onclick = () => { $("pd").close(); };
+$("pd").onclose = () => history.replaceState(null, "", location.pathname);
+setInterval(() => { if(tab==="outreach" && tid && !document.hidden) refresh(); }, 30000);
+if(location.hash.startsWith("#p=")){ document.querySelector('[data-tab=outreach]').click(); openProspect(location.hash.slice(3)); }
+loadTenants();
+</script>
+</body>
+</html>
