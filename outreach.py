@@ -25,7 +25,7 @@ SEND_HOURS = (9, 19)                     # local time, Mon-Fri
 CAPS = {"linkedin_invite": 20, "linkedin": 40, "email": 40}  # per day, per sender account
 MIN_GAP = dt.timedelta(hours=2)          # never two unanswered sends to one person closer than this
 MAX_UNANSWERED = 7                       # hard stop on outbound touches without a reply
-SYNC_EVERY = dt.timedelta(hours=3)       # backstop poll; webhooks are the fast path
+SYNC_EVERY = dt.timedelta(hours=1)       # backstop poll; webhooks (registered in Unipile dashboard) are the fast path
 ACTIVE = ("new", "active", "engaged")
 TERMINAL = ("meeting", "not_interested", "do_not_contact", "completed", "error")
 BOOKING_LINK = os.environ.get("BOOKING_LINK", "")
