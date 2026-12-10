@@ -4,6 +4,6 @@ python-multipart
 psycopg[binary]
 httpx
 python-dotenv
-google-genai
+google-genai==2.7.0
 openpyxl
 tzdata

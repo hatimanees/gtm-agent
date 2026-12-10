@@ -13,7 +13,8 @@ MAX_STEPS = 40
 HISTORY_TURNS = 20
 
 # Hosted: GEMINI_API_KEY (no service-account file needed). Local: Vertex with ADC as before.
-client = (genai.Client(vertexai=False, api_key=os.environ["GEMINI_API_KEY"]) if os.environ.get("GEMINI_API_KEY") else
+client = (genai.Client(vertexai=False, api_key=os.environ["GEMINI_API_KEY"],
+                       http_options=types.HttpOptions(api_version="v1beta"))  # preview models live on v1beta if os.environ.get("GEMINI_API_KEY") else
           genai.Client(vertexai=True, project=os.environ["GOOGLE_VERTEX_PROJECT"],
                        location=os.environ.get("GTM_VERTEX_LOCATION", "global")))
 
