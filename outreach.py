@@ -1,6 +1,6 @@
 """Outreach engine. Each prospect is worked individually toward its objective: the agent is woken (new prospect,
 scheduled check-in, reply, accepted invite), sees everything so far, takes ONE step and decides when to look again.
-Hard safety rails (send window, daily caps, spacing, touch limit) live in code, not in the prompt."""
+Hard safety rails (daily caps, spacing, touch limit) live in code, not in the prompt."""
 import csv
 import datetime as dt
 import io
@@ -19,7 +19,6 @@ import tools
 import unipile
 from agent import MODEL, TZ, client
 
-SEND_HOURS = (9, 19)                     # local time, Mon-Fri; answers to their messages go out 24/7
 REPLY_DELAY = (60, 180)                  # seconds before answering; the 5-min tick adds up to 5 min more
 CAPS = {"linkedin_invite": 20, "linkedin": 40, "email": 40}  # per day, per sender account
 MIN_GAP = dt.timedelta(hours=2)          # never two unanswered sends to one person closer than this
@@ -206,7 +205,7 @@ How you work (defaults):
   (max 200 chars) only with a genuinely specific reason. Once connected (or already 1st degree), DMs are allowed. When someone
   accepts, a short, natural DM within a day is good.
 - Use the channels you have. Don't hit both channels on the same day unless one is just a connection request. Default pace:
-  if they haven't replied, follow up the next working day, alternating channels with a new angle each time, then widen the gaps
+  if they haven't replied, follow up the next day, alternating channels with a new angle each time, then widen the gaps
   (2-3 days) after the third message and finish with a short break-up note. Adapt to what happens.
 - Every follow-up adds something new: a proof point, an insight, a sharper question. Never "just following up", "bumping this",
   "circling back", "hope this finds you well".
@@ -222,7 +221,7 @@ How you work (defaults):
   check-in set status completed and flag 'done' with a one-line summary.
 - Use action none to wait (e.g. invite pending: check back in 2-3 days; still pending after ~7 days: continue on email only).
 - Never invent facts about the prospect. Flag 'action' whenever a human should step in; don't flag routine sends.
-- Times below are in {tz}. Pick next_check_in_hours so follow-ups land on working days at plausible times."""
+- Times below are in {tz}. You work 24/7, weekends and nights included: never hold a message back for office hours or a weekday."""
 
 
 def _instructions(tid) -> str | None:
@@ -337,18 +336,7 @@ def _notify(p, level, reason):
             pass  # a failed notification must not fail the step; the flag is still on the dashboard
 
 
-def _open_at(t: dt.datetime) -> dt.datetime:
-    """t itself if inside the sending window, else the next time the window opens."""
-    local = t.astimezone(TZ)
-    for _ in range(8):
-        if local.weekday() < 5 and SEND_HOURS[0] <= local.hour < SEND_HOURS[1]:
-            return local
-        nine = local.replace(hour=SEND_HOURS[0], minute=0, second=0, microsecond=0)
-        local = nine if local.weekday() < 5 and local.hour < SEND_HOURS[0] else nine + dt.timedelta(days=1)
-    return local
-
-
-def step(pid, reason: str, anytime: bool = False):
+def step(pid, reason: str):
     if not db.q("update gtm.prospects set locked_until = now() + interval '5 minutes' where id=%s "
                 "and (locked_until is null or locked_until < now()) returning id", (pid,)):
         return  # someone else is already working this prospect
@@ -362,17 +350,8 @@ def step(pid, reason: str, anytime: bool = False):
             sync(_get(pid))  # pulls any existing LinkedIn conversation in as context
             p = _get(pid)
         now = _now()
-        opens = _open_at(now)
-        off_hours = opens > now and not anytime
-        if off_hours and not p["reply_pending_at"]:  # like a human: act when the working day starts, not at 2am
-            _set(pid, next_action_at=opens + dt.timedelta(minutes=random.randint(5, 50)))
-            return
         ts_text, ts = _timeline(p)
         can, notes = _allowed(p, ts)
-        if off_hours:  # only answer where they wrote; anything else waits for working hours
-            their = next((t["channel"] for t in reversed(ts) if t["direction"] == "in"), None)
-            can = [c for c in can if c == their]
-            notes.append("outside working hours: you may only answer their message, on the channel they used")
         if p["reply_pending_at"]:
             reason = "they sent you a new message: answer it"
         d = _decide(p, reason, ts_text, can, notes)
@@ -421,7 +400,7 @@ def list_outreach(tid, ids=None) -> dict:
 
 
 def _wake(tid, ids, reason) -> dict:
-    """Make live prospects reconsider now. step() still enforces the window, caps and gaps."""
+    """Make live prospects reconsider now. step() still enforces caps and gaps."""
     live = db.q("update gtm.prospects set next_action_at = now() where tenant_id=%s and id = any(%s::uuid[]) and not paused "
                 "and status = any(%s) returning *", (tid, ids, list(ACTIVE)))
     errors = []
@@ -537,11 +516,5 @@ if __name__ == "__main__":  # self-checks for the pure logic, no network
     assert r["email"] == "ada@x.io" and r["linkedin_url"] == "https://www.linkedin.com/in/ada-l" and r["data"]["Notes"] == "met at summit"
     assert map_row({"email": "nope"})["email"] is None
     assert map_row({"First Name": "A", "Last Name": "B"})["name"] == "A B"
-    sat = dt.datetime(2026, 12, 12, 10, 0, tzinfo=TZ)  # Saturday
-    assert _open_at(sat).weekday() == 0 and _open_at(sat).hour == 9
-    wed_night = dt.datetime(2026, 12, 9, 22, 0, tzinfo=TZ)
-    assert _open_at(wed_night) == dt.datetime(2026, 12, 10, 9, 0, tzinfo=TZ)
-    tue_noon = dt.datetime(2026, 12, 8, 12, 0, tzinfo=TZ)
-    assert _open_at(tue_noon) == tue_noon
     assert _strip_quote("sounds good\n\nOn Tue, 8 Dec, Hatim <h@x.io> wrote:\n> hi") == "sounds good"
     print("outreach self-check ok")

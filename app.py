@@ -155,7 +155,7 @@ def prospect_op(pid: str, body: Op, bg: BackgroundTasks):
         raise HTTPException(400, "unknown op")
     db.q(f"update gtm.prospects set {sets[body.op]}, updated_at = now() where id=%s", (pid,))
     if body.op == "run":
-        bg.add_task(outreach.step, pid, "the human asked you to look at this prospect now", True)
+        bg.add_task(outreach.step, pid, "the human asked you to look at this prospect now")
     return {"ok": True}
 
 

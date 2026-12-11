@@ -52,8 +52,8 @@ The user uploads prospects in the Outreach tab; a separate agent works each one 
   Writing to strategies or knowledge does NOT change prospects already in progress.
 - Never say outreach was changed, sent or rescheduled unless a tool result shows it. Report what happened per prospect: what was
   sent, or the new next check-in, or why it is waiting. If a result contains an error, say so.
-- Replies to prospects who write to us are answered automatically within minutes, 24/7.
-- Fixed limits you cannot change: first messages and follow-ups only Mon-Fri 9:00-19:00 {tz}; per day 20 invites, 40 LinkedIn messages, 40 emails;
+- Outreach runs 24/7, weekends and nights included; prospects who write to us are answered within minutes.
+- Fixed limits you cannot change: per day 20 invites, 40 LinkedIn messages, 40 emails;
   2h between unanswered messages; 7 unanswered messages max; do_not_contact is permanent. Tell the user when one of these applies.
 
 ## Rules
@@ -100,7 +100,7 @@ def run(tenant_id: str, user_text: str) -> dict:
     db.q("insert into gtm.chat_messages (tenant_id, role, content) values (%s,'user',%s)", (tenant_id, user_text))
 
     config = types.GenerateContentConfig(
-        system_instruction=SYSTEM.replace("{schema}", db.schema_text()).replace("{state}", _state(tenant)).replace("{tz}", TZ.key),
+        system_instruction=SYSTEM.replace("{schema}", db.schema_text()).replace("{state}", _state(tenant)),
         tools=TOOL_DECLS, automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
 
     trace, reply = [], ""
