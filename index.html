@@ -176,6 +176,7 @@ function renderData(d){
 }
 
 const fmt = t => t ? new Date(t).toLocaleString([], {weekday:"short", day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"}) : "–";
+const replying = p => p.reply_pending_at && p.next_action_at && !p.paused;
 let prospects = [];
 $("sheetUpload").onclick = async e => {
   const f = $("sheet").files[0]; if(!f || !tid) return;
@@ -198,7 +199,7 @@ function renderProspects(ps){
     <td>${p.flag_level?`<span class="pill f-${p.flag_level}">${esc(p.flag_level)}</span><div>${esc(p.flag_reason)}</div>`:""}</td>
     <td class="muted">${esc(p.li_state||"–")}</td>
     <td>${p.sent} / ${p.replies}<div class="muted">${fmt(p.last_touch)}</div></td>
-    <td><div>${p.next_action_at && !p.paused ? fmt(p.next_action_at) : "–"}</div><div class="muted">${esc(p.plan||"")}</div></td></tr>`).join("")
+    <td>${replying(p) ? `<div><b>Replied, answering ~${fmt(p.next_action_at)}</b></div>` : `<div>${p.next_action_at && !p.paused ? fmt(p.next_action_at) : "–"}</div><div class="muted">${esc(p.plan||"")}</div>`}</td></tr>`).join("")
     || `<tr><td colspan="6" class="empty">No prospects yet. Upload a sheet above.</td></tr>`;
   $("prospects").querySelectorAll("tr[data-id]").forEach(r => r.onclick = () => openProspect(r.dataset.id));
 }
@@ -215,7 +216,7 @@ async function openProspect(id){
     <p class="muted">${esc([p.title,p.company,p.email,p.li_state&&("LinkedIn: "+p.li_state)].filter(Boolean).join(" · "))}${p.linkedin_url?` · <a href="${esc(p.linkedin_url)}" target="_blank" rel="noopener">profile</a>`:""}</p>
     <p><b>Objective:</b> ${esc(p.objective)} · <span class="pill s-${p.status}">${esc(p.status)}</span></p>
     ${p.flag_level?`<div class="card"><span class="pill f-${p.flag_level}">${esc(p.flag_level)}</span> ${esc(p.flag_reason)}</div>`:""}
-    <div class="card"><b>Next check-in ${p.paused?"(paused)":fmt(p.next_action_at)}</b><div>${esc(p.plan||"Not planned yet")}</div></div>
+    <div class="card">${replying(p) ? `<b>Replied, answering ~${fmt(p.next_action_at)}</b>` : `<b>Next check-in ${p.paused?"(paused)":fmt(p.next_action_at)}</b><div>${esc(p.plan||"Not planned yet")}</div>`}</div>
     <div class="tl">${touches.map(t=>`<div class="t ${t.direction}"><small>${fmt(t.created_at)} · ${t.channel==="agent"?"agent note":esc(t.channel)} ${label[t.direction]?"· "+label[t.direction]:""}${t.subject?" · "+esc(t.subject):""}</small>${esc(t.body)}</div>`).join("") || '<p class="muted">No activity yet.</p>'}</div>`;
   if(!$("pd").open) $("pd").showModal();
 }

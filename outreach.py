@@ -19,7 +19,8 @@ import tools
 import unipile
 from agent import MODEL, TZ, client
 
-SEND_HOURS = (9, 19)                     # local time, Mon-Fri
+SEND_HOURS = (9, 19)                     # local time, Mon-Fri; answers to their messages go out 24/7
+REPLY_DELAY = (60, 180)                  # seconds before answering; the 5-min tick adds up to 5 min more
 CAPS = {"linkedin_invite": 20, "linkedin": 40, "email": 40}  # per day, per sender account
 MIN_GAP = dt.timedelta(hours=2)          # never two unanswered sends to one person closer than this
 MAX_UNANSWERED = 7                       # hard stop on outbound touches without a reply
@@ -31,6 +32,11 @@ BOOKING_LINK = os.environ.get("BOOKING_LINK", "")
 
 def _now():
     return dt.datetime.now(dt.timezone.utc)
+
+
+def _reply_arrived(p):
+    """Queue an answer: due in a couple of minutes, any hour. Each further message restarts the delay."""
+    _set(p["id"], reply_pending_at=_now(), next_action_at=_now() + dt.timedelta(seconds=random.randint(*REPLY_DELAY)))
 
 
 def _ts(s: str) -> dt.datetime:
@@ -170,12 +176,14 @@ def sync(p, pending: set | None = None) -> list[str]:
                 new = _touch(p, "linkedin", "out" if mine else "in", m.get("text") or "(attachment)", external_id=m["id"], at=m["timestamp"])
                 if new and not mine and _ts(m["timestamp"]) > p["created_at"]:
                     wake.append("new LinkedIn message from them")
+                    _reply_arrived(p)
     first_email = db.q("select min(created_at) t from gtm.touches where prospect_id=%s and channel='email' and direction='out'", (p["id"],))[0]["t"]
     if p["email"] and first_email:
         after = first_email.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         for e in sorted(unipile.emails_from(p["email"], after), key=lambda e: e.get("date") or ""):
             if _touch(p, "email", "in", _strip_quote(e.get("body_plain") or e.get("snippet")), e.get("subject"), e["id"], e.get("date")):
                 wake.append("new email reply from them")
+                _reply_arrived(p)
             _set(p["id"], last_email_id=e["id"])
     _set(p["id"], last_synced_at=_now())
     return list(dict.fromkeys(wake))
@@ -209,6 +217,7 @@ How you work (defaults):
   Interested: propose a quick call {booking}; status engaged. They confirm a time or book: status meeting, flag 'done'.
   Not now / not interested: one gracious close, status not_interested, flag 'info'. Stop / unsubscribe / hostile: action none,
   status do_not_contact, flag 'info'.
+  Automated replies (out of office, ticket received): never answer them; action none and check back when the person is likely available.
 - Objective achieved: flag 'done'. Reasonable sequence exhausted with no response: send a short break-up note, then on the next
   check-in set status completed and flag 'done' with a one-line summary.
 - Use action none to wait (e.g. invite pending: check back in 2-3 days; still pending after ~7 days: continue on email only).
@@ -354,19 +363,28 @@ def step(pid, reason: str, anytime: bool = False):
             p = _get(pid)
         now = _now()
         opens = _open_at(now)
-        if opens > now and not anytime:  # like a human: act when the working day starts, not at 2am
+        off_hours = opens > now and not anytime
+        if off_hours and not p["reply_pending_at"]:  # like a human: act when the working day starts, not at 2am
             _set(pid, next_action_at=opens + dt.timedelta(minutes=random.randint(5, 50)))
             return
         ts_text, ts = _timeline(p)
         can, notes = _allowed(p, ts)
+        if off_hours:  # only answer where they wrote; anything else waits for working hours
+            their = next((t["channel"] for t in reversed(ts) if t["direction"] == "in"), None)
+            can = [c for c in can if c == their]
+            notes.append("outside working hours: you may only answer their message, on the channel they used")
+        if p["reply_pending_at"]:
+            reason = "they sent you a new message: answer it"
         d = _decide(p, reason, ts_text, can, notes)
+        if _get(pid)["reply_pending_at"] != p["reply_pending_at"]:
+            return  # they wrote again while we were thinking; the queued wake-up answers everything together
         if d["action"] not in can:
             d["action"] = "none"
         if d["action"] != "none":
             _execute(_get(pid), d)
         status = d["status"]
         hours = min(max(float(d.get("next_check_in_hours") or 24), 0.5), 24 * 21)
-        upd = {"status": status, "plan": d["plan"],
+        upd = {"status": status, "plan": d["plan"], "reply_pending_at": None,
                "next_action_at": None if status in TERMINAL else now + dt.timedelta(hours=hours, minutes=random.randint(0, 40))}
         if d.get("flag_level", "none") != "none":
             upd.update(flag_level=d["flag_level"], flag_reason=d.get("flag_reason") or d["plan"])
@@ -388,7 +406,7 @@ WAKE_INLINE = 5  # ponytail: wake this many while the chat waits; the 5-min tick
 
 
 def list_outreach(tid, ids=None) -> dict:
-    rows = db.q("""select p.id, p.name, p.company, p.title, p.status, p.paused, p.objective, p.plan, p.next_action_at, p.li_state,
+    rows = db.q("""select p.id, p.name, p.company, p.title, p.status, p.paused, p.objective, p.plan, p.next_action_at, p.reply_pending_at, p.li_state,
                           p.email is not null has_email, p.flag_level, p.flag_reason,
                           (select count(*) from gtm.touches t where t.prospect_id=p.id and t.direction='out') sent,
                           (select count(*) from gtm.touches t where t.prospect_id=p.id and t.direction='in') replies,
@@ -443,7 +461,7 @@ def update_outreach(tid, prospect_ids: list[str], instruction: str | None = None
         raise ValueError("a selected prospect is do_not_contact, which is permanent. Nothing was changed.")
     upd = {k: v for k, v in {"objective": objective, "paused": paused, "status": status, "next_action_at": at}.items() if v is not None}
     if status in TERMINAL:
-        upd["next_action_at"] = None
+        upd.update(next_action_at=None, reply_pending_at=None)
     if clear_flag:
         upd.update(flag_level=None, flag_reason=None)
     for p in ps:
@@ -464,7 +482,7 @@ def _sync_then_step(p, pending=None):
     except Exception as e:
         _set(p["id"], last_synced_at=_now(), flag_level="action", flag_reason=f"Sync failed: {e}"[:600])
         return
-    if wake and not p["paused"] and p["status"] != "do_not_contact":
+    if wake and not p["paused"] and p["status"] != "do_not_contact" and not _get(p["id"])["reply_pending_at"]:
         step(p["id"], "; ".join(wake))
 
 
@@ -487,8 +505,9 @@ def tick() -> dict:
                      (_now() - SYNC_EVERY,))
         for p in stale:
             _sync_then_step(p)
-        due = db.q("select id, status from gtm.prospects where not paused and status in ('new','active','engaged') "
-                   "and next_action_at <= now() order by next_action_at limit 10")
+        due = db.q("select id, status from gtm.prospects where not paused and status <> 'do_not_contact' "
+                   "and (status in ('new','active','engaged') or reply_pending_at is not null) "
+                   "and next_action_at <= now() order by reply_pending_at is null, next_action_at limit 10")
         for r in due:
             step(r["id"], "new prospect: research is done, plan and make the first move" if r["status"] == "new"
                  else "scheduled check-in: your own follow-up reminder fired")

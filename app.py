@@ -128,7 +128,7 @@ async def upload_prospects(tid: str, bg: BackgroundTasks, file: UploadFile = Fil
 def list_prospects(tid: str):
     _tenant(tid)
     return db.q("""select p.id, p.name, p.company, p.title, p.email, p.linkedin_url, p.status, p.paused, p.plan,
-                          p.next_action_at, p.flag_level, p.flag_reason, p.li_state, p.objective, p.updated_at,
+                          p.next_action_at, p.reply_pending_at, p.flag_level, p.flag_reason, p.li_state, p.objective, p.updated_at,
                           (select count(*) from gtm.touches t where t.prospect_id=p.id and t.direction='out') sent,
                           (select count(*) from gtm.touches t where t.prospect_id=p.id and t.direction='in') replies,
                           (select max(created_at) from gtm.touches t where t.prospect_id=p.id and t.direction<>'event') last_touch

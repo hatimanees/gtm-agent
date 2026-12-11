@@ -115,6 +115,7 @@ create unique index if not exists prospects_li_uq on gtm.prospects (tenant_id, l
 
 -- Standing instructions every prospect agent obeys (cadence, tone, offer); set from the chat.
 alter table gtm.tenants add column if not exists outreach_instructions text;
+alter table gtm.prospects add column if not exists reply_pending_at timestamptz;  -- they wrote and the agent hasn't handled it yet
 
 -- Timeline of every touch in and out (plus system events like "connection accepted").
 create table if not exists gtm.touches (
