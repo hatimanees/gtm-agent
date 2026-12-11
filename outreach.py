@@ -9,7 +9,6 @@ import os
 import random
 import re
 import threading
-from zoneinfo import ZoneInfo
 
 from google.genai import types
 from psycopg import sql
@@ -18,9 +17,8 @@ from psycopg.types.json import Jsonb
 import db
 import tools
 import unipile
-from agent import MODEL, client
+from agent import MODEL, TZ, client
 
-TZ = ZoneInfo(os.environ.get("SEND_TZ", "Asia/Kolkata"))
 SEND_HOURS = (9, 19)                     # local time, Mon-Fri
 CAPS = {"linkedin_invite": 20, "linkedin": 40, "email": 40}  # per day, per sender account
 MIN_GAP = dt.timedelta(hours=2)          # never two unanswered sends to one person closer than this
@@ -189,15 +187,19 @@ SYSTEM = """You are {sender}, personally doing outbound for {company}. You are w
 Each time you are woken you see everything so far, choose exactly ONE next move, and decide when to look again.
 You are not running a fixed sequence: you adapt to this person, like a sharp human SDR who keeps their own follow-up reminders.
 
-How you work:
+Your manager's instructions (STANDING INSTRUCTIONS, and MANAGER lines in the timeline; the latest wins) override the default pacing,
+channel and style below. If your previous plan conflicts with them, drop the plan. They never override an opt-out or the rule
+against inventing facts.
+
+How you work (defaults):
 - First touch: open with something specific to them (role, company, a recent event from research). One idea, one soft ask.
   No links or attachments in a first touch. Emails 50-90 words, LinkedIn DMs under 60 words.
 - LinkedIn: if not connected you can only send a connection request. Usually send it with NO note (empty text); add a note
   (max 200 chars) only with a genuinely specific reason. Once connected (or already 1st degree), DMs are allowed. When someone
   accepts, a short, natural DM within a day is good.
-- Use the channels you have. Don't hit both channels on the same day unless one is just a connection request. A typical shape is
-  connect + email day 1, DM after acceptance, a follow-up with a new angle on day 3-4, a nudge on the other channel around day 7,
-  a short break-up note around day 12-14 - but adapt to what happens.
+- Use the channels you have. Don't hit both channels on the same day unless one is just a connection request. Default pace:
+  if they haven't replied, follow up the next working day, alternating channels with a new angle each time, then widen the gaps
+  (2-3 days) after the third message and finish with a short break-up note. Adapt to what happens.
 - Every follow-up adds something new: a proof point, an insight, a sharper question. Never "just following up", "bumping this",
   "circling back", "hope this finds you well".
 - Style: plain and conversational, like a busy founder typing. No buzzwords, no exclamation marks, no em dashes, no emojis,
@@ -214,13 +216,17 @@ How you work:
 - Times below are in {tz}. Pick next_check_in_hours so follow-ups land on working days at plausible times."""
 
 
+def _instructions(tid) -> str | None:
+    return db.q("select outreach_instructions i from gtm.tenants where id=%s", (tid,))[0]["i"]
+
+
 def _company_context(tid) -> str:
     one = lambda s: db.q(s, (tid,))
     return json.dumps({
         "company": one("select name, one_liner, product, pricing, value_props, proof_points from gtm.company_profiles where tenant_id=%s"),
         "icps": one("select name, firmographics, buying_triggers from gtm.icps where tenant_id=%s and status<>'archived'"),
         "personas": one("select name, titles, pains, goals, objections from gtm.personas where tenant_id=%s"),
-        "strategy": one("select name, motion, messaging_pillars, constraints from gtm.strategies where tenant_id=%s and status<>'archived'"),
+        "strategy": one("select name, motion, channels, messaging_pillars, constraints, details from gtm.strategies where tenant_id=%s and status<>'archived'"),
         "asset_proof": one("select filename, extracted from gtm.assets where tenant_id=%s and score >= 50"),
         "knowledge": one("select topic, content from gtm.knowledge where tenant_id=%s order by created_at desc limit 20"),
     }, default=str)[:30000]
@@ -229,7 +235,8 @@ def _company_context(tid) -> str:
 def _timeline(p) -> tuple[str, list[dict]]:
     ts = db.q("select * from gtm.touches where prospect_id=%s order by created_at, id", (p["id"],))
     who = {"out": "YOU", "in": "THEM", "event": "EVENT"}
-    lines = [f"[{t['created_at'].astimezone(TZ):%a %d %b %H:%M}] {('YOUR NOTE' if t['channel'] == 'agent' else who[t['direction']])}"
+    special = {"agent": "YOUR NOTE", "manager": "MANAGER"}
+    lines = [f"[{t['created_at'].astimezone(TZ):%a %d %b %H:%M}] {special.get(t['channel']) or who[t['direction']]}"
              f" via {t['channel']}{' | subject: ' + t['subject'] if t['subject'] else ''}: {t['body']}" for t in ts]
     return "\n".join(lines[-60:]) or "(nothing yet)", ts
 
@@ -276,6 +283,7 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
              "email_thread_open": bool(p["last_email_id"]), "your_previous_plan": p["plan"],
              "actions_allowed_now": can or ["none"], "blocked": notes}
     prompt = (f"NOW: {dt.datetime.now(TZ):%A %d %b %Y %H:%M} ({TZ.key})\nWOKEN BECAUSE: {reason}\n\nOBJECTIVE: {p['objective']}\n\n"
+              f"STANDING INSTRUCTIONS: {_instructions(p['tenant_id']) or '(none)'}\n\n"
               f"PROSPECT: {json.dumps({k: p[k] for k in ('name', 'title', 'company', 'data')}, default=str)}\n"
               f"RESEARCH: {json.dumps(p['research'], default=str)[:10000]}\n\nSTATE: {json.dumps(state, default=str)}\n\n"
               f"TIMELINE (oldest first):\n{ts_text}\n\nCOMPANY CONTEXT: {_company_context(p['tenant_id'])}")
@@ -372,6 +380,80 @@ def step(pid, reason: str, anytime: bool = False):
             _touch(p, "agent", "event", f"Error: {msg}")
     finally:
         _set(pid, locked_until=None)
+
+
+# ---------------------------------------------------------------- controls for the chat agent (tools.py)
+
+WAKE_INLINE = 5  # ponytail: wake this many while the chat waits; the 5-min tick picks up the rest
+
+
+def list_outreach(tid, ids=None) -> dict:
+    rows = db.q("""select p.id, p.name, p.company, p.title, p.status, p.paused, p.objective, p.plan, p.next_action_at, p.li_state,
+                          p.email is not null has_email, p.flag_level, p.flag_reason,
+                          (select count(*) from gtm.touches t where t.prospect_id=p.id and t.direction='out') sent,
+                          (select count(*) from gtm.touches t where t.prospect_id=p.id and t.direction='in') replies,
+                          (select json_build_object('at', t.created_at, 'channel', t.channel, 'direction', t.direction, 'text', left(t.body, 400))
+                             from gtm.touches t where t.prospect_id=p.id and t.direction<>'event' order by t.created_at desc limit 1) last_message
+                   from gtm.prospects p where p.tenant_id=%s and (%s::uuid[] is null or p.id = any(%s::uuid[]))
+                   order by p.updated_at desc limit 100""", (tid, ids, ids))
+    for r in rows:
+        if r["next_action_at"]:
+            r["next_action_at"] = f"{r['next_action_at'].astimezone(TZ):%a %d %b %H:%M} {TZ.key}"
+    return {"standing_instructions": _instructions(tid), "prospects": rows}
+
+
+def _wake(tid, ids, reason) -> dict:
+    """Make live prospects reconsider now. step() still enforces the window, caps and gaps."""
+    live = db.q("update gtm.prospects set next_action_at = now() where tenant_id=%s and id = any(%s::uuid[]) and not paused "
+                "and status = any(%s) returning *", (tid, ids, list(ACTIVE)))
+    errors = []
+    for p in live[:WAKE_INLINE]:
+        try:
+            if p["research"] is not None:
+                sync(p)  # never follow up over a reply we haven't seen yet
+            step(p["id"], reason)
+        except Exception as e:
+            errors.append(f"{p['name'] or p['id']}: {e}"[:300])
+    out = list_outreach(tid, ids)
+    if len(live) > WAKE_INLINE:
+        out["queued"] = f"{len(live) - WAKE_INLINE} more will re-plan over the next few minutes"
+    if errors:
+        out["errors"] = errors
+    return out
+
+
+def set_outreach_instructions(tid, instructions: str) -> dict:
+    db.q("update gtm.tenants set outreach_instructions=%s where id=%s", (instructions.strip() or None, tid))
+    ids = [r["id"] for r in db.q("select id from gtm.prospects where tenant_id=%s and not paused and status = any(%s)", (tid, list(ACTIVE)))]
+    return _wake(tid, ids, "your manager changed the standing instructions: re-plan this prospect under them")
+
+
+def update_outreach(tid, prospect_ids: list[str], instruction: str | None = None, objective: str | None = None,
+                    paused: bool | None = None, status: str | None = None, next_check_in: str | None = None,
+                    clear_flag: bool = False) -> dict:
+    if status not in (None, "active", "meeting", "not_interested", "do_not_contact", "completed"):
+        raise ValueError(f"bad status {status}")
+    at = _ts(next_check_in) if next_check_in else None
+    if at and at.tzinfo is None:
+        at = at.replace(tzinfo=TZ)
+    ps = db.q("select * from gtm.prospects where tenant_id=%s and id = any(%s::uuid[])", (tid, prospect_ids))
+    if len(ps) != len(set(prospect_ids)):
+        raise ValueError("some prospect_ids don't exist; use ids from list_outreach. Nothing was changed.")
+    if any(p["status"] == "do_not_contact" for p in ps):
+        raise ValueError("a selected prospect is do_not_contact, which is permanent. Nothing was changed.")
+    upd = {k: v for k, v in {"objective": objective, "paused": paused, "status": status, "next_action_at": at}.items() if v is not None}
+    if status in TERMINAL:
+        upd["next_action_at"] = None
+    if clear_flag:
+        upd.update(flag_level=None, flag_reason=None)
+    for p in ps:
+        if upd:
+            _set(p["id"], **upd)
+        if instruction:
+            _touch(p, "manager", "event", instruction)
+    if at is None and (instruction or objective or paused is False or status == "active"):
+        return _wake(tid, prospect_ids, "your manager just gave you new direction on this prospect: " + (instruction or "see the objective and status"))
+    return list_outreach(tid, prospect_ids)
 
 
 # ---------------------------------------------------------------- triggers

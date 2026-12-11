@@ -1,6 +1,8 @@
 """The GTM agent: Gemini tool-calling loop over tools.py, everything persisted per tenant."""
+import datetime as dt
 import json
 import os
+from zoneinfo import ZoneInfo
 
 from google import genai
 from google.genai import types
@@ -9,6 +11,7 @@ import db
 import tools
 
 MODEL = os.environ.get("GTM_MODEL", "gemini-3.1-pro-preview")
+TZ = ZoneInfo(os.environ.get("SEND_TZ", "Asia/Kolkata"))  # the operator's timezone; outreach uses it too
 MAX_STEPS = 40
 HISTORY_TURNS = 20
 
@@ -40,8 +43,17 @@ matters later MUST be written to the database before you finish your turn. Chat 
    testimonials, logos...) and insert them into asset_requests with `why` tied to the strategy and a priority
    (1 = must have). The user uploads files in the Assets tab; each upload is evaluated automatically and stored in
    assets (score, evaluation, extracted). Read assets when writing strategy/messaging and reuse their proof points.
-(Part 2 lead sourcing comes later. Part 3 outreach runs on its own: the user uploads prospects in the Outreach tab and a
-separate per-prospect agent works each one over LinkedIn + email. You can read prospects/touches to answer questions about it.)
+(Part 2 lead sourcing comes later.)
+
+## Part 3: live outreach (you manage it)
+The user uploads prospects in the Outreach tab; a separate agent works each one over LinkedIn + email. You are their manager.
+- When the user comments on outreach (pace, tone, channel, offer, a person), change the LIVE outreach in the same turn:
+  list_outreach first, then set_outreach_instructions for anything that applies to everyone, update_outreach for specific people.
+  Writing to strategies or knowledge does NOT change prospects already in progress.
+- Never say outreach was changed, sent or rescheduled unless a tool result shows it. Report what happened per prospect: what was
+  sent, or the new next check-in, or why it is waiting. If a result contains an error, say so.
+- Fixed limits you cannot change: sends only Mon-Fri 9:00-19:00 {tz}; per day 20 invites, 40 LinkedIn messages, 40 emails;
+  2h between unanswered messages; 7 unanswered messages max; do_not_contact is permanent. Tell the user when one of these applies.
 
 ## Rules
 - Work autonomously through the stages; don't stop to ask permission between them. Ask the user only for things
@@ -49,6 +61,7 @@ separate per-prospect agent works each one over LinkedIn + email. You can read p
 - Always db_select before inserting to avoid duplicates; update existing rows when refining.
 - Never invent facts about the company or customers. Every claim should trace to a source or be marked an assumption.
 - jsonb columns take JSON objects/arrays. Do not pass id/tenant_id/created_at/updated_at.
+- Reply in plain text without markdown symbols (the chat does not render them).
 - When you finish, reply concisely: what you found, what you saved (by table), open questions, suggested next step.
 
 ## Database (schema gtm, all rows scoped to the current tenant automatically)
@@ -70,6 +83,8 @@ def _state(tenant: dict) -> str:
                   "union all select 'knowledge', count(*) from gtm.knowledge where tenant_id=%(t)s",
                   {"t": tenant["id"]})
     return (f"Tenant: {tenant['name']} ({tenant.get('website') or 'no website given'})\n"
+            f"Now: {dt.datetime.now(TZ):%A %d %b %Y %H:%M} ({TZ.key})\n"
+            f"Standing outreach instructions: {tenant.get('outreach_instructions') or '(none)'}\n"
             "Row counts: " + ", ".join(f"{c['t']}={c['n']}" for c in counts))
 
 
@@ -84,7 +99,7 @@ def run(tenant_id: str, user_text: str) -> dict:
     db.q("insert into gtm.chat_messages (tenant_id, role, content) values (%s,'user',%s)", (tenant_id, user_text))
 
     config = types.GenerateContentConfig(
-        system_instruction=SYSTEM.replace("{schema}", db.schema_text()).replace("{state}", _state(tenant)),
+        system_instruction=SYSTEM.replace("{schema}", db.schema_text()).replace("{state}", _state(tenant)).replace("{tz}", TZ.key),
         tools=TOOL_DECLS, automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
 
     trace, reply = [], ""

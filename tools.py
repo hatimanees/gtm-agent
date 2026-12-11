@@ -49,6 +49,22 @@ def apollo_enrich_company(domain: str):
     return {k: org.get(k) for k in keep if org.get(k)}
 
 
+# Lazy imports: outreach imports this module (and agent), so importing it at the top would be circular.
+def list_outreach():
+    import outreach
+    return outreach.list_outreach(db.current_tenant.get())
+
+
+def update_outreach(**kw):
+    import outreach
+    return outreach.update_outreach(db.current_tenant.get(), **kw)
+
+
+def set_outreach_instructions(instructions: str):
+    import outreach
+    return outreach.set_outreach_instructions(db.current_tenant.get(), instructions)
+
+
 OBJ = {"type": "object", "additionalProperties": True}
 TOOLS = {
     "db_select": (db.select, "Read rows of the current tenant from a table. Filters are column=value equality.",
@@ -75,6 +91,25 @@ TOOLS = {
                                                         "subpage_hint": {"type": "string"}}, "required": ["urls"]}),
     "apollo_enrich_company": (apollo_enrich_company, "Firmographics for a company domain from Apollo (industry, headcount, revenue, funding, tech stack).",
                               {"type": "object", "properties": {"domain": {"type": "string"}}, "required": ["domain"]}),
+    "list_outreach": (list_outreach, "Live outreach state: the standing instructions plus every prospect's id, status, objective, plan, "
+                                     "next check-in, flag, sent/reply counts and last touch.", {"type": "object", "properties": {}}),
+    "set_outreach_instructions": (set_outreach_instructions,
+        "Replace the company-wide standing instructions (cadence, tone, channels, offer, do/don't) that every prospect agent obeys, "
+        "for current and future prospects. Pass the FULL text, merging in what is already there. Wakes all live prospects so they "
+        "re-plan, and possibly send, under the new instructions right away.",
+        {"type": "object", "properties": {"instructions": {"type": "string"}}, "required": ["instructions"]}),
+    "update_outreach": (update_outreach,
+        "Change specific live prospects. `instruction` tells that prospect's agent what to do or change (e.g. 'follow up today on LinkedIn, "
+        "mention the pilot'); it wakes now, writes the message itself and may send a REAL message. Returns the resulting state.",
+        {"type": "object", "properties": {
+            "prospect_ids": {"type": "array", "items": {"type": "string"}, "description": "ids from list_outreach"},
+            "instruction": {"type": "string"},
+            "objective": {"type": "string", "description": "new objective"},
+            "paused": {"type": "boolean"},
+            "status": {"type": "string", "enum": ["active", "meeting", "not_interested", "do_not_contact", "completed"],
+                       "description": "active reopens a closed prospect; do_not_contact is permanent"},
+            "next_check_in": {"type": "string", "description": "ISO 8601 with timezone; only to reschedule without acting now"},
+            "clear_flag": {"type": "boolean"}}, "required": ["prospect_ids"]}),
 }
 
 

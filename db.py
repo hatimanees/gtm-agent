@@ -15,6 +15,7 @@ load_dotenv(Path(__file__).with_name(".env"), override=True)  # project override
 
 SCHEMA = "gtm"
 HIDDEN = {"tenants", "chat_messages"}  # agent never reads/writes these directly
+ENGINE_OWNED = {"prospects", "touches"}  # readable, but only the outreach engine writes them (see outreach.update_outreach)
 READONLY_COLS = {"id", "tenant_id", "created_at", "updated_at"}
 
 current_tenant: contextvars.ContextVar[str] = contextvars.ContextVar("current_tenant")
@@ -76,11 +77,17 @@ def _validate(schema: dict, table: str, cols) -> None:
 
 
 def _writable(schema: dict, table: str, values: dict) -> dict:
+    _not_engine_owned(table)
     values = {k: v for k, v in values.items() if k not in READONLY_COLS}
     _validate(schema, table, values)
     if not values:
         raise ValueError("no writable columns given")
     return {k: Jsonb(v) if isinstance(v, (dict, list)) else v for k, v in values.items()}
+
+
+def _not_engine_owned(table: str) -> None:
+    if table in ENGINE_OWNED:
+        raise ValueError(f"{table} is read-only here; use update_outreach / set_outreach_instructions")
 
 
 def _t(table):
@@ -120,6 +127,7 @@ def update(table: str, id: str, values: dict) -> list[dict]:
 
 def delete(table: str, id: str) -> list[dict]:
     _validate(_columns(), table, [])
+    _not_engine_owned(table)
     return q(sql.SQL("delete from {} where id = %s and tenant_id = %s returning id").format(_t(table)),
              [id, current_tenant.get()])
 
@@ -131,6 +139,10 @@ if __name__ == "__main__":  # self-check of the trust boundary, no DB needed
             _validate(s, *bad); raise AssertionError(f"accepted {bad}")
         except ValueError:
             pass
+    try:
+        _writable(s, "prospects", {"status": "meeting"}); raise AssertionError("generic write to prospects accepted")
+    except ValueError:
+        pass
     w = _writable(s, "icps", {"id": "x", "tenant_id": "evil", "name": "n", "details": {"a": 1}})
     assert set(w) == {"name", "details"} and isinstance(w["details"], Jsonb)
     print("db self-check ok")

@@ -113,6 +113,9 @@ create table if not exists gtm.prospects (
 create unique index if not exists prospects_email_uq on gtm.prospects (tenant_id, lower(email)) where email is not null;
 create unique index if not exists prospects_li_uq on gtm.prospects (tenant_id, linkedin_url) where linkedin_url is not null;
 
+-- Standing instructions every prospect agent obeys (cadence, tone, offer); set from the chat.
+alter table gtm.tenants add column if not exists outreach_instructions text;
+
 -- Timeline of every touch in and out (plus system events like "connection accepted").
 create table if not exists gtm.touches (
   id bigserial primary key,
