@@ -121,7 +121,7 @@ create table if not exists gtm.touches (
   id bigserial primary key,
   tenant_id uuid not null references gtm.tenants on delete cascade,
   prospect_id uuid not null references gtm.prospects on delete cascade,
-  channel text not null,    -- linkedin_invite | linkedin | email | event
+  channel text not null,    -- linkedin_invite | linkedin | email | event | agent | manager
   direction text not null check (direction in ('out','in','event')),
   subject text, body text, external_id text,
   created_at timestamptz not null default now()

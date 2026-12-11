@@ -64,7 +64,7 @@ def li_send(text: str, chat_id: str | None, user_id: str) -> tuple[str, str | No
     if chat_id:
         r = call("POST", f"/{acc('linkedin')}/chats/{chat_id}/messages/send", json={"text": text})
     else:
-        r = call("POST", f"/{acc('linkedin')}/chats/send", json={"text": text, "users_ids": user_id})
+        r = call("POST", f"/{acc('linkedin')}/inboxes/CLASSIC_PRIMARY/chats/send", json={"text": text, "users_ids": user_id})
         chat_id = r["chat_id"]
     mid = r.get("message_id")
     return chat_id, (mid[0] if isinstance(mid, list) else mid)
