@@ -154,6 +154,7 @@ def _strip_quote(t: str) -> str:
 
 def sync(p, pending: set | None = None) -> list[str]:
     """Pull the truth from Unipile into the timeline. Returns reasons to wake the agent."""
+    db.current_tenant.set(p["tenant_id"])  # Unipile calls use this company's key + accounts
     wake = []
     if p["li_state"] == "invite_pending":
         pending = unipile.li_pending_ids() if pending is None else pending
@@ -253,7 +254,9 @@ def _allowed(p, ts) -> tuple[list[str], list[str]]:
     """Actions the code permits right now, plus the reasons others are blocked (shown to the agent)."""
     today = dt.datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
     used = {r["channel"]: r["n"] for r in db.q(
-        "select channel, count(*) n from gtm.touches where direction='out' and created_at >= %s group by channel", (today,))}
+        "select channel, count(*) n from gtm.touches where direction='out' and created_at >= %s and tenant_id in "
+        "(select id from gtm.tenants where unipile_key_enc is not distinct from (select unipile_key_enc from gtm.tenants where id=%s)) "
+        "group by channel", (today, p["tenant_id"]))}
     last_in = max((t["created_at"] for t in ts if t["direction"] == "in"), default=None)
     outs = [t for t in ts if t["direction"] == "out" and (last_in is None or t["created_at"] > last_in)]
     notes = []
@@ -329,11 +332,14 @@ def _execute(p, d):
 def _notify(p, level, reason):
     to = os.environ.get("NOTIFY_EMAIL")
     if to and level in ("action", "done"):
+        tok = db.current_tenant.set(None)  # operator alert: send from the shared mailbox, never a customer's own
         try:
             url = os.environ.get("PUBLIC_URL", "")
             unipile.send_email(to, None, f"[outreach] {level}: {p['name'] or p['email']}", f"{reason}\n\n{url}/#p={p['id']}")
         except Exception:
             pass  # a failed notification must not fail the step; the flag is still on the dashboard
+        finally:
+            db.current_tenant.reset(tok)
 
 
 def step(pid, reason: str):
@@ -343,6 +349,7 @@ def step(pid, reason: str):
     p = None
     try:
         p = _get(pid)
+        db.current_tenant.set(p["tenant_id"])  # Unipile calls use this company's key + accounts
         if p["paused"] or p["status"] == "do_not_contact":
             return
         if p["research"] is None:
@@ -474,10 +481,15 @@ def tick() -> dict:
     try:
         live = "not paused and status not in ('do_not_contact','error') and research is not null"
         pend = db.q(f"select * from gtm.prospects where li_state='invite_pending' and {live}")
-        if pend:
-            ids = unipile.li_pending_ids()
+        for tid in {p["tenant_id"] for p in pend}:
+            db.current_tenant.set(tid)
+            try:
+                ids = unipile.li_pending_ids()
+            except Exception as e:  # one company's bad key must not stop everyone else's outreach
+                print(f"pending invites for tenant {tid} failed:", e)
+                continue
             for p in pend:
-                if p["li_id"] not in ids:
+                if p["tenant_id"] == tid and p["li_id"] not in ids:
                     _sync_then_step(p, ids)
         stale = db.q(f"select * from gtm.prospects where {live} and created_at > now() - interval '60 days' "
                      "and (last_synced_at is null or last_synced_at < %s) order by last_synced_at nulls first limit 20",
@@ -495,13 +507,15 @@ def tick() -> dict:
         _tick_lock.release()
 
 
-def on_webhook(payload: dict):
+def on_webhook(payload: dict, tenant: str | None = None):
     """Unipile event: find the prospects it mentions, then sync (the API, not the payload, is the source of truth)."""
     raw = json.dumps(payload)
     strs = set(re.findall(r'"([^"\\]{3,300})"', raw))
     lower = [s.lower() for s in strs]
     ps = db.q("select * from gtm.prospects where status <> 'do_not_contact' and "
-              "(lower(email) = any(%s) or li_id = any(%s) or li_chat_id = any(%s))", (lower, list(strs), list(strs)))
+              "(lower(email) = any(%s) or li_id = any(%s) or li_chat_id = any(%s)) and tenant_id in "
+              "(select id from gtm.tenants where id = %s::uuid or (%s::uuid is null and unipile_key_enc is null))",
+              (lower, list(strs), list(strs), tenant, tenant))
     for p in ps:
         if "email.new.bounce" in raw and p["email"] and p["email"].lower() in raw.lower():
             _set(p["id"], email=None, flag_level="action", flag_reason=f"Email to {p['email']} bounced; removed it. LinkedIn only from now.")

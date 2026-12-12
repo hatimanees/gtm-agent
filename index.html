@@ -81,6 +81,7 @@
     <h2>Uploaded &amp; evaluated</h2><div id="assetList"></div>
   </section>
   <section id="outreach">
+    <div class="card" id="unipileCard"></div>
     <div class="card">
       <div class="row"><b>Add prospects</b><span class="muted">CSV or Excel. Any columns; it looks for name, email, LinkedIn URL, company, title (an "objective" column overrides per row).</span></div>
       <div class="row" style="margin-top:8px">
@@ -100,7 +101,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const api = async (path, opts={}) => { const r = await fetch(path, opts); if(!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.statusText); return r.json(); };
-const json = (p, body) => api(p, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+const json = (p, body, method="POST") => api(p, {method, headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 let tid = localStorage.tid, tab = "chat";
 
@@ -140,7 +141,34 @@ async function refresh(){
   if(tab==="chat"){ $("log").innerHTML=""; (await api(`/api/tenants/${tid}/chat`)).forEach(renderMsg); }
   if(tab==="assets") renderAssets(await api(`/api/tenants/${tid}/data`));
   if(tab==="data") renderData(await api(`/api/tenants/${tid}/data`));
-  if(tab==="outreach") renderProspects(await api(`/api/tenants/${tid}/prospects`));
+  if(tab==="outreach"){ loadUnipile(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); }
+}
+
+async function loadUnipile(){ renderUnipile(await api(`/api/tenants/${tid}/unipile`)); }
+function renderUnipile(s, msg=""){
+  const opts = (kind, cur) => `<option value="">First connected ${kind} account</option>` + s.accounts.filter(a=>a.kind===kind)
+    .map(a=>`<option value="${esc(a.id)}" ${a.id===cur?"selected":""}>${esc(a.name||a.id)} (${esc(a.provider)})</option>`).join("");
+  $("unipileCard").innerHTML = `
+    <div class="row"><b>Sending accounts</b><span class="muted">${s.own_key ? `This company's own Unipile key (${esc(s.key_hint)})` : "Shared Unipile key"}</span></div>
+    ${s.error ? `<div class="f-action" style="margin-top:6px">Unipile: ${esc(s.error)}</div>` : ""}
+    <div class="row" style="margin-top:8px">
+      <input type="password" id="uKey" autocomplete="off" style="flex:1;min-width:260px" aria-label="Unipile API key" placeholder="${s.own_key ? "Paste a new key to replace it" : "Paste this company's Unipile API key to send from their accounts"}">
+      <button id="uKeySave">Save key</button>${s.own_key ? '<button id="uKeyClear">Use shared key</button>' : ""}
+    </div>
+    <div class="row" style="margin-top:8px">
+      <label>LinkedIn <select id="uLi">${opts("linkedin", s.linkedin_account)}</select></label>
+      <label>Email <select id="uEm">${opts("email", s.email_account)}</select></label>
+      <button id="uAcct">Save accounts</button>
+    </div>
+    <div id="uMsg" class="muted">${esc(msg)}</div>`;
+  const put = async (body, btn) => {
+    btn.disabled = true;
+    try { const r = await json(`/api/tenants/${tid}/unipile`, body, "PUT"); renderUnipile(r, r.warning || "Saved."); }
+    catch(err){ $("uMsg").textContent = "Error: " + err.message; btn.disabled = false; }
+  };
+  $("uKeySave").onclick = e => { const k = $("uKey").value.trim(); if(k) put({api_key:k}, e.target); };
+  if(s.own_key) $("uKeyClear").onclick = e => confirm("Stop using this company's key and send from the shared accounts?") && put({api_key:""}, e.target);
+  $("uAcct").onclick = e => put({linkedin_account:$("uLi").value, email_account:$("uEm").value}, e.target);
 }
 $("sendForm").onsubmit = async e => {
   e.preventDefault(); const text = $("input").value.trim(); if(!text || !tid) return;
@@ -222,7 +250,7 @@ async function openProspect(id){
 }
 $("pdClose").onclick = () => { $("pd").close(); };
 $("pd").onclose = () => history.replaceState(null, "", location.pathname);
-setInterval(() => { if(tab==="outreach" && tid && !document.hidden) refresh(); }, 30000);
+setInterval(async () => { if(tab==="outreach" && tid && !document.hidden) renderProspects(await api(`/api/tenants/${tid}/prospects`)); }, 30000);
 if(location.hash.startsWith("#p=")){ document.querySelector('[data-tab=outreach]').click(); openProspect(location.hash.slice(3)); }
 loadTenants();
 </script>

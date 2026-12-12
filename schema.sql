@@ -135,3 +135,9 @@ do $$ declare t text; begin
   end loop;
 end $$;
 
+
+-- Bring-your-own Unipile: a company's own API key (Fernet-encrypted with SECRET_KEY; null = shared UNIPILE_API_KEY)
+-- and the account it sends from per channel (null = first running account behind the key).
+alter table gtm.tenants add column if not exists unipile_key_enc text;
+alter table gtm.tenants add column if not exists unipile_linkedin_account text;
+alter table gtm.tenants add column if not exists unipile_email_account text;

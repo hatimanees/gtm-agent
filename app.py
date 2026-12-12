@@ -26,6 +26,7 @@ DATA_TABLES = ["company_profiles", "competitors", "icps", "personas", "strategie
 PASSWORD = os.environ.get("APP_PASSWORD")      # basic auth for the dashboard + API (any username)
 TICK_TOKEN = os.environ.get("TICK_TOKEN", "")  # shared secret for cron + webhook URLs
 OPEN_PATHS = ("/healthz", "/api/tick", "/api/webhooks/")
+TENANT_COLS = "id, name, website, created_at"   # never select * : tenants holds the encrypted Unipile key
 
 
 @app.middleware("http")
@@ -71,12 +72,12 @@ def healthz():
 
 @app.get("/api/tenants")
 def list_tenants():
-    return db.q("select * from gtm.tenants order by created_at desc")
+    return db.q(f"select {TENANT_COLS} from gtm.tenants order by created_at desc")
 
 
 @app.post("/api/tenants")
 def create_tenant(t: NewTenant):
-    return db.q("insert into gtm.tenants (name, website) values (%s, %s) returning *", (t.name, t.website))[0]
+    return db.q(f"insert into gtm.tenants (name, website) values (%s, %s) returning {TENANT_COLS}", (t.name, t.website))[0]
 
 
 @app.get("/api/tenants/{tid}/chat")
@@ -109,6 +110,54 @@ async def upload(tid: str, file: UploadFile = File(...), request_id: str | None 
 
 
 # ---------------------------------------------------------------- outreach
+
+class UnipileSettings(BaseModel):
+    api_key: str | None = None           # "" = remove, back to the shared key
+    linkedin_account: str | None = None  # "" = first running account
+    email_account: str | None = None
+
+
+@app.get("/api/tenants/{tid}/unipile")
+def get_unipile(tid: str):
+    _tenant(tid)
+    return unipile.settings()
+
+
+@app.put("/api/tenants/{tid}/unipile")
+def set_unipile(tid: str, body: UnipileSettings):
+    _tenant(tid)
+    upd, warning = {}, None
+    if body.api_key is not None:
+        key = body.api_key.strip()
+        if key:
+            try:
+                unipile.running.__wrapped__(key)  # validate against Unipile before storing
+            except Exception as e:
+                raise HTTPException(400, f"Unipile rejected that key: {e}")
+            try:
+                upd["unipile_key_enc"] = unipile.encrypt(key)
+            except RuntimeError as e:
+                raise HTTPException(500, str(e))
+        else:
+            upd["unipile_key_enc"] = None
+        upd.update(unipile_linkedin_account=None, unipile_email_account=None)  # old picks belong to the old key
+    for kind in unipile.KINDS:
+        v = getattr(body, f"{kind}_account")
+        if v is not None:
+            upd[f"unipile_{kind}_account"] = v or None
+    if upd:
+        db.q(f"update gtm.tenants set {', '.join(f'{c} = %s' for c in upd)} where id = %s", [*upd.values(), tid])
+    url = os.environ.get("PUBLIC_URL")
+    if upd.get("unipile_key_enc"):
+        if url and TICK_TOKEN:
+            try:
+                unipile.ensure_webhook(f"{url}/api/webhooks/unipile?token={TICK_TOKEN}&tenant={tid}")
+            except Exception as e:
+                warning = f"Key saved, but webhook registration failed ({e}); replies will be picked up by the hourly sync instead."
+        else:
+            warning = "Key saved. PUBLIC_URL/TICK_TOKEN aren't set, so no webhook: replies are picked up by the hourly sync."
+    return {**unipile.settings(), "warning": warning}
+
 
 @app.post("/api/tenants/{tid}/prospects")
 async def upload_prospects(tid: str, bg: BackgroundTasks, file: UploadFile = File(...), objective: str = Form(...)):
@@ -166,8 +215,8 @@ def tick(bg: BackgroundTasks):
 
 
 @app.post("/api/webhooks/unipile")
-async def unipile_webhook(request: Request, bg: BackgroundTasks):
-    bg.add_task(outreach.on_webhook, await request.json())
+async def unipile_webhook(request: Request, bg: BackgroundTasks, tenant: str | None = None):
+    bg.add_task(outreach.on_webhook, await request.json(), tenant)
     return {"ok": True}
 
 
