@@ -160,6 +160,8 @@ function renderUnipile(s, msg=""){
       <label>Email <select id="uEm">${opts("email", s.email_account)}</select></label>
       <button id="uAcct">Save accounts</button>
     </div>
+    ${s.webhook_url ? `<div class="row" style="margin-top:8px"><span class="muted">Webhook URL (add in ${s.own_key ? "this company's" : "the shared"} Unipile dashboard; events: message.new, relation.new, email.new, email.new.bounce)</span>
+      <input readonly id="uHook" value="${esc(s.webhook_url)}" style="flex:1;min-width:260px" aria-label="Webhook URL" onclick="this.select()"><button id="uHookCopy">Copy</button></div>` : ""}
     <div id="uMsg" class="muted">${esc(msg)}</div>`;
   const put = async (body, btn) => {
     btn.disabled = true;
@@ -168,6 +170,7 @@ function renderUnipile(s, msg=""){
   };
   $("uKeySave").onclick = e => { const k = $("uKey").value.trim(); if(k) put({api_key:k}, e.target); };
   if(s.own_key) $("uKeyClear").onclick = e => confirm("Stop using this company's key and send from the shared accounts?") && put({api_key:""}, e.target);
+  if(s.webhook_url) $("uHookCopy").onclick = () => navigator.clipboard.writeText(s.webhook_url).then(() => $("uMsg").textContent = "Webhook URL copied.");
   $("uAcct").onclick = e => put({linkedin_account:$("uLi").value, email_account:$("uEm").value}, e.target);
 }
 $("sendForm").onsubmit = async e => {

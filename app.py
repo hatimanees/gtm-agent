@@ -117,10 +117,17 @@ class UnipileSettings(BaseModel):
     email_account: str | None = None
 
 
+def _unipile_settings(tid: str) -> dict:
+    """settings() plus the webhook URL to paste into this key's Unipile dashboard (own key -> tenant-scoped URL)."""
+    s, url = unipile.settings(), os.environ.get("PUBLIC_URL")
+    s["webhook_url"] = f"{url}/api/webhooks/unipile?token={TICK_TOKEN}" + (f"&tenant={tid}" if s["own_key"] else "")         if url and TICK_TOKEN else None
+    return s
+
+
 @app.get("/api/tenants/{tid}/unipile")
 def get_unipile(tid: str):
     _tenant(tid)
-    return unipile.settings()
+    return _unipile_settings(tid)
 
 
 @app.put("/api/tenants/{tid}/unipile")
@@ -156,7 +163,7 @@ def set_unipile(tid: str, body: UnipileSettings):
                 warning = f"Key saved, but webhook registration failed ({e}); replies will be picked up by the hourly sync instead."
         else:
             warning = "Key saved. PUBLIC_URL/TICK_TOKEN aren't set, so no webhook: replies are picked up by the hourly sync."
-    return {**unipile.settings(), "warning": warning}
+    return {**_unipile_settings(tid), "warning": warning}
 
 
 @app.post("/api/tenants/{tid}/prospects")
