@@ -141,3 +141,24 @@ end $$;
 alter table gtm.tenants add column if not exists unipile_key_enc text;
 alter table gtm.tenants add column if not exists unipile_linkedin_account text;
 alter table gtm.tenants add column if not exists unipile_email_account text;
+
+-- Generative dashboard: metric cards the chat agent writes as one SELECT. Each runs read-only as role gtm_cards,
+-- which can only see the cards.* views; those filter to the tenant in cards.tenant, so a card never sees another company.
+create table if not exists gtm.dashboard_cards (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  title text not null, sql text not null, explanation text not null,
+  created_at timestamptz not null default now()
+);
+create schema if not exists cards;
+create or replace view cards.prospects with (security_barrier) as
+  select * from gtm.prospects where tenant_id = nullif(current_setting('cards.tenant', true), '')::uuid;
+create or replace view cards.touches with (security_barrier) as
+  select * from gtm.touches where tenant_id = nullif(current_setting('cards.tenant', true), '')::uuid;
+do $$ begin
+  if not exists (select from pg_roles where rolname = 'gtm_cards') then create role gtm_cards nologin; end if;
+end $$;
+grant gtm_cards to current_user;
+revoke all on schema cards from public;
+grant usage on schema cards to gtm_cards;
+grant select on cards.prospects, cards.touches to gtm_cards;

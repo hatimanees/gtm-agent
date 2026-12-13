@@ -191,6 +191,19 @@ def list_prospects(tid: str):
                    from gtm.prospects p where p.tenant_id=%s order by (p.flag_level is null), p.updated_at desc""", (tid,))
 
 
+@app.get("/api/tenants/{tid}/cards")
+def cards(tid: str):
+    _tenant(tid)
+    out = []
+    for c in db.q("select id, title, sql, explanation from gtm.dashboard_cards where tenant_id=%s order by created_at", (tid,)):
+        try:
+            c["value"] = db.card_value(tid, c.pop("sql"))
+        except Exception as e:  # one broken card must not blank the dashboard
+            c["value"], c["error"] = None, str(e)[:200]
+        out.append(c)
+    return out
+
+
 @app.get("/api/prospects/{pid}")
 def prospect(pid: str):
     p = db.q("select * from gtm.prospects where id=%s", (pid,))

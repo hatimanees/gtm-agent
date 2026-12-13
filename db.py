@@ -1,6 +1,7 @@
 """Postgres access + the tenant-scoped generic CRUD the agent uses."""
 import contextvars
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -14,7 +15,7 @@ load_dotenv(r"C:\env\.env")
 load_dotenv(Path(__file__).with_name(".env"), override=True)  # project overrides (SUPABASE_DB_URL etc.)
 
 SCHEMA = "gtm"
-HIDDEN = {"tenants", "chat_messages"}  # agent never reads/writes these directly
+HIDDEN = {"tenants", "chat_messages", "dashboard_cards"}  # agent never reads/writes these directly
 ENGINE_OWNED = {"prospects", "touches"}  # readable, but only the outreach engine writes them (see outreach.update_outreach)
 READONLY_COLS = {"id", "tenant_id", "created_at", "updated_at"}
 
@@ -132,6 +133,34 @@ def delete(table: str, id: str) -> list[dict]:
              [id, current_tenant.get()])
 
 
+# Role escape (set_config('role'...)), tenant switch (set_config('cards.tenant'...)), SQL-in-a-string executors,
+# file/large-object access, catalogs, unicode-escaped names and a second statement (no-params execute allows several).
+_CARD_BLOCK = re.compile(r"set_config|_to_xml|ts_stat|ts_rewrite|dblink|\blo_|pg_|u&|;", re.I)
+
+
+def card_sql_ok(query: str, schemas: set[str]) -> bool:
+    plain = query.replace('"', "")
+    return bool(re.match(r"\s*(select|with)\b", plain, re.I)) and not _CARD_BLOCK.search(plain) and \
+        not any(re.search(rf"\b{re.escape(n)}\s*\.", plain, re.I) for n in schemas - {"cards"})
+
+
+def card_value(tenant_id: str, query: str):
+    """Run an agent-written dashboard card: one SELECT, read-only, 5s cap, as role gtm_cards over the cards.* views
+    of this tenant only. Returns the first column of the first row."""
+    query = query.strip().rstrip(";").strip()
+    if not card_sql_ok(query, {r["nspname"] for r in q("select nspname from pg_namespace")}):
+        raise ValueError("card SQL must be a single SELECT over prospects and touches only (no schema names, no set_config/pg_ functions)")
+    with _lock:
+        conn = _connection()
+        with conn.transaction():
+            for stmt in ("set transaction read only", "set local statement_timeout = '5s'",
+                         "set local search_path = cards", "set local role gtm_cards"):
+                conn.execute(stmt)
+            conn.execute("select set_config('cards.tenant', %s, true)", (str(tenant_id),))
+            row = conn.execute(query).fetchone()
+    return next(iter(row.values()), None) if row else None
+
+
 if __name__ == "__main__":  # self-check of the trust boundary, no DB needed
     s = {"icps": {"id": "uuid", "tenant_id": "uuid", "name": "text", "details": "jsonb"}, "tenants": {"id": "uuid"}}
     for bad in [("tenants", []), ("nope", []), ("icps", ["password"])]:
@@ -145,4 +174,10 @@ if __name__ == "__main__":  # self-check of the trust boundary, no DB needed
         pass
     w = _writable(s, "icps", {"id": "x", "tenant_id": "evil", "name": "n", "details": {"a": 1}})
     assert set(w) == {"name", "details"} and isinstance(w["details"], Jsonb)
+    ns = {"gtm", "public", "pg_catalog", "cards"}
+    assert card_sql_ok("select count(*) from prospects p where p.status = 'engaged'", ns)
+    for bad in ["select * from gtm.tenants", 'select * from "gtm".tenants', "select set_config('role','postgres',true)",
+                "select query_to_xml('select 1', true, true, '')", "select 1; delete from prospects",
+                "delete from prospects", "select pg_read_file('x')", 'select * from U&"gtm".tenants']:
+        assert not card_sql_ok(bad, ns), bad
     print("db self-check ok")

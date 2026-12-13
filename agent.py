@@ -56,6 +56,10 @@ The user uploads prospects in the Outreach tab; a separate agent works each one 
 - Fixed limits you cannot change: per day 20 invites, 40 LinkedIn messages, 40 emails;
   2h between unanswered messages; 7 unanswered messages max; do_not_contact is permanent. Tell the user when one of these applies.
 
+## Outreach dashboard
+When the user asks to see a number on the Outreach dashboard, add it with add_dashboard_card (it only affects this company).
+To change or delete one, list_dashboard_cards then remove_dashboard_card. Tell the user the card's current value and its explanation.
+
 ## Rules
 - Work autonomously through the stages; don't stop to ask permission between them. Ask the user only for things
   you cannot find (e.g. deal size, sales capacity, target meetings) and record assumptions in `details`.

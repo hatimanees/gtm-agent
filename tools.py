@@ -65,6 +65,22 @@ def set_outreach_instructions(instructions: str):
     return outreach.set_outreach_instructions(db.current_tenant.get(), instructions)
 
 
+def add_dashboard_card(title: str, sql: str, explanation: str):
+    t = db.current_tenant.get()
+    value = db.card_value(t, sql)  # test-run first: a card that errors is never saved
+    db.q("insert into gtm.dashboard_cards (tenant_id, title, sql, explanation) values (%s, %s, %s, %s)", (t, title, sql, explanation))
+    return {"saved": title, "current_value": value}
+
+
+def list_dashboard_cards():
+    return db.q("select id, title, sql, explanation from gtm.dashboard_cards where tenant_id=%s order by created_at",
+                (db.current_tenant.get(),))
+
+
+def remove_dashboard_card(card_id: str):
+    return db.q("delete from gtm.dashboard_cards where id=%s and tenant_id=%s returning title", (card_id, db.current_tenant.get()))
+
+
 OBJ = {"type": "object", "additionalProperties": True}
 TOOLS = {
     "db_select": (db.select, "Read rows of the current tenant from a table. Filters are column=value equality.",
@@ -110,6 +126,19 @@ TOOLS = {
                        "description": "active reopens a closed prospect; do_not_contact is permanent"},
             "next_check_in": {"type": "string", "description": "ISO 8601 with timezone; only to reschedule without acting now"},
             "clear_flag": {"type": "boolean"}}, "required": ["prospect_ids"]}),
+    "add_dashboard_card": (add_dashboard_card,
+        "Add a metric card to this company's Outreach dashboard. `sql` is ONE PostgreSQL SELECT returning one value (first column "
+        "of first row; format it in SQL, e.g. round(...)||'%'). Only tables `prospects` and `touches` exist (same columns as "
+        "gtm.prospects / gtm.touches, already filtered to this company); write them without a schema prefix. Status meanings: "
+        "new/active = being worked, engaged = replied, meeting = meeting booked, completed/not_interested/do_not_contact = closed. "
+        "touches.direction: out = we sent, in = they wrote, event = system event. `explanation`: one plain-English sentence a "
+        "non-technical person understands, saying exactly what is counted. The SQL is test-run; fix and retry on error.",
+        {"type": "object", "properties": {"title": {"type": "string"}, "sql": {"type": "string"}, "explanation": {"type": "string"}},
+         "required": ["title", "sql", "explanation"]}),
+    "list_dashboard_cards": (list_dashboard_cards, "This company's custom dashboard cards (id, title, sql, explanation).",
+                             {"type": "object", "properties": {}}),
+    "remove_dashboard_card": (remove_dashboard_card, "Remove a custom dashboard card by id (to change one: remove, then add).",
+                              {"type": "object", "properties": {"card_id": {"type": "string"}}, "required": ["card_id"]}),
 }
 
 
