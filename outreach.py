@@ -1,6 +1,7 @@
 """Outreach engine. Each prospect is worked individually toward its objective: the agent is woken (new prospect,
 scheduled check-in, reply, accepted invite), sees everything so far, takes ONE step and decides when to look again.
 Hard safety rails (daily caps, spacing, touch limit) live in code, not in the prompt."""
+import base64
 import csv
 import datetime as dt
 import io
@@ -220,6 +221,9 @@ How you work (defaults):
   Automated replies (out of office, ticket received): never answer them; action none and check back when the person is likely available.
 - Objective achieved: flag 'done'. Reasonable sequence exhausted with no response: send a short break-up note, then on the next
   check-in set status completed and flag 'done' with a one-line summary.
+- Attachments: you may attach ONE file from attachable_assets (attach_asset_id) to a LinkedIn DM or email when it genuinely
+  helps: they asked for material, or a follow-up where that asset is the new proof point. Never on a first touch or a connection
+  request, never a file this person already got (timeline shows "(attached: ...)"). Refer to it naturally in the text.
 - Use action none to wait (e.g. invite pending: check back in 2-3 days; still pending after ~7 days: continue on email only).
 - Never invent facts about the prospect. Flag 'action' whenever a human should step in; don't flag routine sends.
 - Times below are in {tz}. You work 24/7, weekends and nights included: never hold a message back for office hours or a weekday."""
@@ -236,7 +240,7 @@ def _company_context(tid) -> str:
         "icps": one("select name, firmographics, buying_triggers from gtm.icps where tenant_id=%s and status<>'archived'"),
         "personas": one("select name, titles, pains, goals, objections from gtm.personas where tenant_id=%s"),
         "strategy": one("select name, motion, channels, messaging_pillars, constraints, details from gtm.strategies where tenant_id=%s and status<>'archived'"),
-        "asset_proof": one("select filename, extracted from gtm.assets where tenant_id=%s and score >= 50"),
+        "asset_proof": one("select id, filename, extracted from gtm.assets where tenant_id=%s and score >= 50"),
         "knowledge": one("select topic, content from gtm.knowledge where tenant_id=%s order by created_at desc limit 20"),
     }, default=str)[:30000]
 
@@ -279,6 +283,7 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
     accts = unipile.accounts()
     sender = os.environ.get("SENDER_NAME") or accts.get("linkedin", {}).get("name") or "the founder"
     company = (db.q("select name from gtm.company_profiles where tenant_id=%s", (p["tenant_id"],)) or [{"name": "our company"}])[0]["name"]
+    files = _attachable(p["tenant_id"])
     schema = {"type": "object", "required": ["reasoning", "action", "status", "next_check_in_hours", "plan", "flag_level"],
               "properties": {
                   "reasoning": {"type": "string", "description": "2-4 sentences: where this prospect stands and why this move"},
@@ -288,11 +293,13 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
                   "status": {"type": "string", "enum": ["active", "engaged", "meeting", "not_interested", "do_not_contact", "completed"]},
                   "next_check_in_hours": {"type": "number", "description": "when to wake and reconsider if nothing new happens"},
                   "plan": {"type": "string", "description": "your follow-up reminder: what you'll do at the next check-in and under what condition"},
+                  "attach_asset_id": {"type": "string", "enum": [""] + [a["id"] for a in files],
+                                      "description": "id from attachable_assets to attach to this DM/email, or empty"},
                   "flag_level": {"type": "string", "enum": ["none", "info", "action", "done"]},
                   "flag_reason": {"type": "string", "description": "one or two sentences for the human, if flagging"}}}
     state = {"status": p["status"], "linkedin": p["li_state"] or "no LinkedIn URL", "email": p["email"] or "no email",
              "email_thread_open": bool(p["last_email_id"]), "your_previous_plan": p["plan"],
-             "actions_allowed_now": can or ["none"], "blocked": notes}
+             "actions_allowed_now": can or ["none"], "blocked": notes, "attachable_assets": files}
     prompt = (f"NOW: {dt.datetime.now(TZ):%A %d %b %Y %H:%M} ({TZ.key})\nWOKEN BECAUSE: {reason}\n\nOBJECTIVE: {p['objective']}\n\n"
               f"STANDING INSTRUCTIONS: {_instructions(p['tenant_id']) or '(none)'}\n\n"
               f"PROSPECT: {json.dumps({k: p[k] for k in ('name', 'title', 'company', 'data')}, default=str)}\n"
@@ -303,6 +310,25 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
     resp = client.models.generate_content(model=MODEL, contents=prompt, config=types.GenerateContentConfig(
         system_instruction=system, response_mime_type="application/json", response_json_schema=schema))
     return json.loads(resp.text)
+
+
+def _attachable(tid) -> list[dict]:
+    """Uploaded assets the agent may attach: evaluated as decent (score >= 50) and with the file still stored."""
+    return db.q("select a.id::text id, a.filename, a.evaluation->>'summary' summary from gtm.assets a "
+                "join gtm.asset_files f on f.asset_id = a.id where a.tenant_id = %s and a.score >= 50", (tid,))
+
+
+def _attachment(p, asset_id) -> tuple[list[dict] | None, str]:
+    """([unipile attachment], ' (attached: name)') for the chosen asset, scoped to the prospect's company."""
+    if not asset_id:
+        return None, ""
+    r = db.q("select a.filename, a.mime_type, f.content from gtm.assets a join gtm.asset_files f on f.asset_id = a.id "
+             "where a.id::text = %s and a.tenant_id = %s", (asset_id, p["tenant_id"]))
+    if not r:
+        raise ValueError(f"asset {asset_id} not found or its file is missing")
+    f = r[0]
+    return [{"filename": f["filename"], "content_type": f["mime_type"] or "application/octet-stream",
+             "content": base64.b64encode(bytes(f["content"])).decode()}], f" (attached: {f['filename']})"
 
 
 def _execute(p, d):
@@ -316,17 +342,19 @@ def _execute(p, d):
     elif a == "linkedin":
         if not text:
             raise ValueError("agent chose linkedin with empty text")
-        chat, mid = unipile.li_send(text, p["li_chat_id"], p["li_id"])
+        files, note = _attachment(p, d.get("attach_asset_id"))
+        chat, mid = unipile.li_send(text, p["li_chat_id"], p["li_id"], files)
         _set(p["id"], li_chat_id=chat)
-        _touch(p, "linkedin", "out", text, external_id=mid)
+        _touch(p, "linkedin", "out", text + note, external_id=mid)
     elif a == "email":
         if not text:
             raise ValueError("agent chose email with empty text")
         in_thread = p["last_email_id"] and p["email_subject"]
         subject = "Re: " + re.sub(r"^(re:\s*)+", "", p["email_subject"], flags=re.I) if in_thread else (d.get("subject") or "quick question")
-        eid = unipile.send_email(p["email"], p["name"], subject, text, p["last_email_id"] if in_thread else None)
+        files, note = _attachment(p, d.get("attach_asset_id"))
+        eid = unipile.send_email(p["email"], p["name"], subject, text, p["last_email_id"] if in_thread else None, files)
         _set(p["id"], last_email_id=eid or p["last_email_id"], email_subject=p["email_subject"] or subject)
-        _touch(p, "email", "out", text, subject, eid or None)
+        _touch(p, "email", "out", text + note, subject, eid or None)
 
 
 def _notify(p, level, reason):

@@ -33,16 +33,6 @@ EVAL_SCHEMA = {
 }
 
 
-# ponytail: local disk storage for localhost; move to S3/Supabase Storage when deployed.
-UPLOADS = Path(__file__).with_name("uploads")
-
-
-def _upload(path: str, data: bytes, mime: str):
-    dest = UPLOADS / path
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
-
-
 def _context(tenant_id: str, request_id: str | None) -> str:
     one = lambda sql_: db.q(sql_, (tenant_id,))
     ctx = {
@@ -64,7 +54,6 @@ def evaluate_and_store(tenant_id: str, filename: str, mime: str, data: bytes, re
         raise ValueError(f"unsupported type {mime}; export as PDF or image (e.g. pptx/docx -> PDF)")
 
     path = f"{tenant_id}/{uuid.uuid4().hex}-{Path(filename).name}"  # .name strips any ../ in user filenames
-    _upload(path, data, mime)
 
     prompt = ("You evaluate a sales/marketing asset a company uploaded for its outbound GTM campaigns. "
               "Judge it against the company, ICP, personas and messaging below (and the requested asset, if any). "
@@ -80,6 +69,8 @@ def evaluate_and_store(tenant_id: str, filename: str, mime: str, data: bytes, re
                                 "size_bytes": len(data), "storage_path": path, "score": ev.get("score"),
                                 "evaluation": {k: v for k, v in ev.items() if k != "extracted"},
                                 "extracted": ev.get("extracted")}])[0]
+    # ponytail: file bytes in Postgres (<=20 MB each); move to object storage if asset volume grows.
+    db.q("insert into gtm.asset_files (asset_id, content) values (%s, %s)", (row["id"], data))
     if request_id:
         db.update("asset_requests", request_id, {"status": "uploaded"})
     return row

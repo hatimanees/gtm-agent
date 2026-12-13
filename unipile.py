@@ -124,12 +124,13 @@ def li_pending_ids() -> set[str]:
     return {r["user"]["id"] for r in data if r.get("user")}
 
 
-def li_send(text: str, chat_id: str | None, user_id: str) -> tuple[str, str | None]:
-    """Send a LinkedIn DM; returns (chat_id, message_id)."""
+def li_send(text: str, chat_id: str | None, user_id: str, attachments: list[dict] | None = None) -> tuple[str, str | None]:
+    """Send a LinkedIn DM (attachments: [{filename, content_type, content(base64)}]); returns (chat_id, message_id)."""
+    body = {"text": text, **({"attachments": attachments} if attachments else {})}
     if chat_id:
-        r = call("POST", f"/{acc('linkedin')}/chats/{chat_id}/messages/send", json={"text": text})
+        r = call("POST", f"/{acc('linkedin')}/chats/{chat_id}/messages/send", json=body)
     else:
-        r = call("POST", f"/{acc('linkedin')}/inboxes/CLASSIC_PRIMARY/chats/send", json={"text": text, "users_ids": user_id})
+        r = call("POST", f"/{acc('linkedin')}/inboxes/CLASSIC_PRIMARY/chats/send", json={**body, "users_ids": user_id})
         chat_id = r["chat_id"]
     mid = r.get("message_id")
     return chat_id, (mid[0] if isinstance(mid, list) else mid)
@@ -144,8 +145,10 @@ def li_messages(chat_id: str, limit: int = 30) -> list[dict]:
     return call("GET", f"/{acc('linkedin')}/chats/{chat_id}/messages", params={"limit": limit})["data"]
 
 
-def send_email(to: str, name: str | None, subject: str, text: str, reply_to_id: str | None = None) -> str:
-    body = {"to": [{"email": to, **({"display_name": name} if name else {})}], "subject": subject, "plain_text": text}
+def send_email(to: str, name: str | None, subject: str, text: str, reply_to_id: str | None = None,
+               attachments: list[dict] | None = None) -> str:
+    body = {"to": [{"email": to, **({"display_name": name} if name else {})}], "subject": subject, "plain_text": text,
+            **({"attachments": attachments} if attachments else {})}
     if reply_to_id:
         body["reply_to_provider_id"] = reply_to_id
     return call("POST", f"/{acc('email')}/emails/send", json=body).get("id")

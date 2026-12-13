@@ -162,3 +162,9 @@ grant gtm_cards to current_user;
 revoke all on schema cards from public;
 grant usage on schema cards to gtm_cards;
 grant select on cards.prospects, cards.touches to gtm_cards;
+
+-- Asset files live in Postgres (Render's disk is wiped on every deploy) so the outreach agent can attach them.
+create table if not exists gtm.asset_files (
+  asset_id uuid primary key references gtm.assets on delete cascade,
+  content bytea not null
+);
