@@ -264,8 +264,8 @@ def _allowed(p, ts) -> tuple[list[str], list[str]]:
     today = dt.datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
     used = {r["channel"]: r["n"] for r in db.q(
         "select channel, count(*) n from gtm.touches where direction='out' and created_at >= %s and tenant_id in "
-        "(select id from gtm.tenants where unipile_key_enc is not distinct from (select unipile_key_enc from gtm.tenants where id=%s)) "
-        "group by channel", (today, p["tenant_id"]))}
+        "(select t.id from gtm.tenants t, gtm.tenants me where me.id=%s and (t.id = me.id or t.owner_id = me.owner_id)) "
+        "group by channel", (today, p["tenant_id"]))}  # ponytail: caps per user; per sending account if users share accounts across keys
     last_in = max((t["created_at"] for t in ts if t["direction"] == "in"), default=None)
     outs = [t for t in ts if t["direction"] == "out" and (last_in is None or t["created_at"] > last_in)]
     notes = []
@@ -540,15 +540,16 @@ def tick() -> dict:
         _tick_lock.release()
 
 
-def on_webhook(payload: dict, tenant: str | None = None):
+def on_webhook(payload: dict, tenant: str | None = None, user: str | None = None):
     """Unipile event: find the prospects it mentions, then sync (the API, not the payload, is the source of truth)."""
     raw = json.dumps(payload)
     strs = set(re.findall(r'"([^"\\]{3,300})"', raw))
     lower = [s.lower() for s in strs]
     ps = db.q("select * from gtm.prospects where status <> 'do_not_contact' and "
               "(lower(email) = any(%s) or li_id = any(%s) or li_chat_id = any(%s)) and tenant_id in "
-              "(select id from gtm.tenants where id = %s::uuid or (%s::uuid is null and unipile_key_enc is null and exists (select 1 from gtm.users u where u.id = t.owner_id and u.is_admin)))",
-              (lower, list(strs), list(strs), tenant, tenant))
+              "(select t.id from gtm.tenants t left join gtm.users u on u.id = t.owner_id where t.id = %s::uuid or t.owner_id = %s::uuid "
+              "or (%s::uuid is null and %s::uuid is null and coalesce(u.unipile_key_enc, t.unipile_key_enc) is null and u.is_admin))",
+              (lower, list(strs), list(strs), tenant, user, tenant, user))
     for p in ps:
         if "email.new.bounce" in raw and p["email"] and p["email"].lower() in raw.lower():
             _set(p["id"], email=None, flag_level="action", flag_reason=f"Email to {p['email']} bounced; removed it. LinkedIn only from now.")

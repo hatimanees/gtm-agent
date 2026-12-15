@@ -161,6 +161,18 @@
   .auth-err{font-size:12.5px;color:var(--bad)} .auth-err:empty{display:none}
   .auth-switch{text-align:center;font-size:13px;color:var(--muted)} .auth-switch button{font-weight:600;color:var(--ink);text-decoration:underline;text-underline-offset:3px}
 
+  /* integrations page */
+  #intg{display:none;grid-column:2/-1;min-width:0;overflow-y:auto}
+  body.intg{grid-template-columns:252px minmax(0,1fr)} body.intg .main,body.intg .panel{display:none} body.intg #intg{display:block}
+  .intg-in{max-width:880px;margin:0 auto;padding:36px 28px 48px;display:grid;gap:16px}
+  .intg-in h1{font-size:28px;font-weight:600;letter-spacing:-.03em} .intg-in>p{color:var(--muted);margin-top:-8px}
+  .prov{display:flex;align-items:center;gap:12px} .prov h3{font-size:14.5px}
+  .tile{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;color:#fff;font:600 12px var(--sans);flex:none}
+  .acct{display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--line-2);font-size:13.5px} .acct:first-child{border-top:0}
+  .acct span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;align-items:start}
+  .sidenav{padding:0 8px 10px} .note{font-size:12px;color:var(--muted);padding:10px 12px;border-radius:10px;background:var(--sunken)}
+
   @media (max-width:1100px){
     body{display:block;overflow:auto;height:auto}
     .side{border-right:0;border-bottom:1px solid var(--line)} .cos{display:flex;overflow-x:auto} .co{width:auto;flex:none}
@@ -175,6 +187,8 @@
   <button class="btn block new" id="newTenant" style="width:auto"></button>
   <div class="label">Strategies</div>
   <nav class="cos" id="cos" aria-label="Strategies"></nav>
+  <div class="label">Setup</div>
+  <nav class="sidenav"><button class="co" id="intgBtn"><i></i><span>Integrations</span></button></nav>
   <div class="foot"><span class="me-av" id="meAv"></span><span class="me-mail" id="meMail"></span>
     <button class="btn ghost icon sm" id="signOut" title="Sign out" aria-label="Sign out"></button></div>
 </aside>
@@ -226,6 +240,8 @@
   </div>
 </aside>
 
+<div id="intg"><div class="intg-in" id="intgBody"></div></div>
+
 <div id="auth"><div class="auth-card">
   <div class="brand"><span class="mark" id="authMark"></span>GTM Agent</div>
   <h1 id="authTitle"></h1>
@@ -263,9 +279,10 @@ const I = {
   db: svg('<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/>'),
   expand: svg('<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>'), shrink: svg('<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>'),
   target: svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>'),
+  plug: svg('<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/>'),
   list: svg('<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'),
 };
-$("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New strategy"; $("sendBtn").innerHTML = I.send; $("wideBtn").innerHTML = I.expand;
+$("intgBtn").querySelector("i").innerHTML = I.plug; $("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New strategy"; $("sendBtn").innerHTML = I.send; $("wideBtn").innerHTML = I.expand;
 const TABS = {assets:[I.file,"Assets"], outreach:[I.users,"Outreach"], data:[I.db,"Data"]};
 document.querySelectorAll("[role=tab]").forEach(b => b.innerHTML = TABS[b.dataset.tab][0] + TABS[b.dataset.tab][1] + (b.dataset.tab==="outreach" ? '<span id="flagBadge"></span>' : ""));
 let tid = localStorage.tid, tab = "assets", tenants = [];
@@ -277,7 +294,7 @@ async function loadTenants(){
 }
 function renderTenants(){
   $("cos").innerHTML = tenants.map(t=>`<button class="co${t.id===tid?" on":""}" data-id="${t.id}"><i>${esc((t.name||"?")[0].toUpperCase())}</i><span>${esc(t.name)}</span></button>`).join("") || `<p class="none">None yet</p>`;
-  $("cos").querySelectorAll(".co").forEach(b => b.onclick = () => { tid = localStorage.tid = b.dataset.id; renderTenants(); refresh(); });
+  $("cos").querySelectorAll(".co").forEach(b => b.onclick = () => { tid = localStorage.tid = b.dataset.id; showIntg(false); renderTenants(); refresh(); });
   const t = tenants.find(t=>t.id===tid);
   $("coName").textContent = t?.name || "No strategy";
   $("coSite").textContent = t?.website ? t.website.replace(/^https?:\/\//,"") : ""; $("coSite").href = t?.website || "#";
@@ -342,33 +359,76 @@ async function refresh(){
 }
 
 async function loadUnipile(){ renderUnipile(await api(`/api/tenants/${tid}/unipile`)); }
+const prov = p => ({LINKEDIN:"LinkedIn",GOOGLE_OAUTH:"Gmail",GOOGLE:"Gmail",OUTLOOK:"Outlook",MAIL:"IMAP",IMAP:"IMAP"})[String(p).toUpperCase()] || p;
 function renderUnipile(s, msg=""){
-  const opts = (kind, cur) => `<option value="">First connected ${kind} account</option>` + s.accounts.filter(a=>a.kind===kind)
-    .map(a=>`<option value="${esc(a.id)}" ${a.id===cur?"selected":""}>${esc(a.name||a.id)} (${esc(a.provider)})</option>`).join("");
-  $("unipileCard").innerHTML = `
-    <div class="row"><h3>Sending accounts</h3><span class="pill">${s.own_key ? `Own Unipile key · ${esc(s.key_hint)}` : "Shared Unipile key"}</span></div>
-    ${s.error ? `<div class="pill f-action" style="margin-top:8px">Unipile: ${esc(s.error)}</div>` : ""}
-    <div class="row" style="margin-top:12px">
-      <input class="input" type="password" id="uKey" autocomplete="off" style="flex:1;min-width:220px" aria-label="Unipile API key" placeholder="${s.own_key ? "Paste a new key to replace it" : "Paste this strategy's Unipile API key to send from their accounts"}">
-      <button class="btn" id="uKeySave">Save key</button>${s.own_key ? '<button class="btn ghost" id="uKeyClear">Use shared key</button>' : ""}
-    </div>
+  const ready = (s.own_key || s.shared) && !s.error;
+  const opts = (kind, cur) => `<option value="">${s.accounts.some(a=>a.kind===kind) ? "Not used" : "None connected"}</option>` + s.accounts.filter(a=>a.kind===kind)
+    .map(a=>`<option value="${esc(a.id)}" ${a.id===cur?"selected":""}>${esc(a.name||a.id)} (${esc(prov(a.provider))})</option>`).join("");
+  const off = ["linkedin","email"].filter(k => !s[k+"_account"]);
+  $("unipileCard").innerHTML = ready ? `
+    <div class="row"><h3>Send from</h3>${off.length ? `<span class="pill f-info">${off.length===2 ? "Pick accounts to start sending" : "No "+(off[0]==="email"?"email":"LinkedIn")+" account picked"}</span>` : `<span class="pill f-done">Ready</span>`}
+      <button class="btn ghost sm" style="margin-left:auto" onclick="showIntg(true)">Manage integrations</button></div>
     <div class="row" style="margin-top:10px">
-      <label class="field" style="flex:1;min-width:160px"><span>LinkedIn</span><select class="input" id="uLi">${opts("linkedin", s.linkedin_account)}</select></label>
-      <label class="field" style="flex:1;min-width:160px"><span>Email</span><select class="input" id="uEm">${opts("email", s.email_account)}</select></label>
-      <button class="btn" id="uAcct" style="align-self:flex-end">Save accounts</button>
+      <label class="field" style="flex:1;min-width:160px"><span>LinkedIn account</span><select class="input" id="uLi">${opts("linkedin", s.linkedin_account)}</select></label>
+      <label class="field" style="flex:1;min-width:160px"><span>Email account</span><select class="input" id="uEm">${opts("email", s.email_account)}</select></label>
+      <button class="btn" id="uAcct" style="align-self:flex-end">Save</button>
     </div>
-    ${s.webhook_url ? `<div class="field" style="margin-top:12px"><span>Webhook URL <span class="muted" style="font-weight:400">· add in ${s.own_key ? "this strategy's" : "the shared"} Unipile dashboard; events: message.new, relation.new, email.new, email.new.bounce</span></span>
-      <div class="row"><input class="input" readonly id="uHook" value="${esc(s.webhook_url)}" style="flex:1;min-width:220px;font:12px var(--mono)" aria-label="Webhook URL" onclick="this.select()"><button class="btn" id="uHookCopy">Copy</button></div></div>` : ""}
-    <div id="uMsg" class="msgline">${esc(msg)}</div>`;
-  const put = async (body, btn) => {
-    btn.disabled = true;
-    try { const r = await json(`/api/tenants/${tid}/unipile`, body, "PUT"); renderUnipile(r, r.warning || "Saved."); }
-    catch(err){ $("uMsg").textContent = "Error: " + err.message; btn.disabled = false; }
+    <div id="uMsg" class="msgline">${esc(msg)}</div>`
+  : `<div class="row"><h3>Send from</h3><span class="pill f-action">Not connected</span></div>
+    <p class="muted">${s.error && (s.own_key || s.shared) ? "Unipile: " + esc(s.error) : "Connect your Unipile account on the Integrations page, then pick which LinkedIn and email account this strategy sends from."}</p>
+    <div class="row" style="margin-top:10px"><button class="btn primary sm" onclick="showIntg(true)">${I.plug}Open integrations</button></div>`;
+  if(ready) $("uAcct").onclick = async e => {
+    e.target.disabled = true;
+    try { renderUnipile(await json(`/api/tenants/${tid}/unipile`, {linkedin_account:$("uLi").value, email_account:$("uEm").value}, "PUT"), "Saved."); }
+    catch(err){ $("uMsg").textContent = "Error: " + err.message; e.target.disabled = false; }
   };
-  $("uKeySave").onclick = e => { const k = $("uKey").value.trim(); if(k) put({api_key:k}, e.target); };
-  if(s.own_key) $("uKeyClear").onclick = e => confirm("Stop using this strategy's key and send from the shared accounts?") && put({api_key:""}, e.target);
-  if(s.webhook_url) $("uHookCopy").onclick = () => navigator.clipboard.writeText(s.webhook_url).then(() => $("uMsg").textContent = "Webhook URL copied.");
-  $("uAcct").onclick = e => put({linkedin_account:$("uLi").value, email_account:$("uEm").value}, e.target);
+}
+
+function showIntg(on, msg=""){
+  document.body.classList.toggle("intg", on); $("intgBtn").classList.toggle("on", on);
+  if(on){ document.querySelectorAll("#cos .co").forEach(b => b.classList.remove("on")); loadIntg(msg); }
+  else if(location.hash) history.replaceState(null, "", location.pathname);
+}
+$("intgBtn").onclick = () => showIntg(true);
+async function loadIntg(msg=""){
+  $("intgBody").innerHTML = `<h1>Integrations</h1><p>Loading…</p>`;
+  try { renderIntg(await api("/api/integrations"), msg); } catch(err){ $("intgBody").innerHTML = `<h1>Integrations</h1><p class="auth-err">${esc(err.message)}</p>`; }
+}
+function renderIntg(s, msg=""){
+  const on = (s.own_key || s.shared) && !s.error;
+  const list = kind => { const a = s.accounts.filter(a=>a.kind===kind);
+    return a.length ? a.map(a=>`<div class="acct"><span>${esc(a.name||a.id)}</span><span class="pill" style="flex:none">${esc(prov(a.provider))}</span><span class="pill f-done" style="flex:none">Running</span></div>`).join("")
+      : `<p class="muted" style="margin-top:4px">${on ? "None connected yet." : "Connect Unipile first."}</p>`; };
+  const card = (kind, mono, color, name, blurb, cta) => `<div class="card"><div class="prov"><span class="tile" style="background:${color}">${mono}</span>
+      <div style="flex:1;min-width:0"><h3>${name}</h3><div class="muted" style="font-size:12.5px">${blurb}</div></div>
+      <button class="btn sm" data-connect="${kind}" ${on?"":"disabled"}>${I.plus}${cta}</button></div>
+      <div style="margin-top:10px">${list(kind)}</div></div>`;
+  $("intgBody").innerHTML = `<h1>Integrations</h1><p>Connect the accounts your strategies send from. Each strategy then picks which ones to use on its Outreach tab.</p>
+    <div class="card"><div class="prov"><span class="tile" style="background:#0b0b0c">U</span>
+      <div style="flex:1;min-width:0"><h3>Unipile</h3><div class="muted" style="font-size:12.5px">Your Unipile account powers LinkedIn and email sending. Get the API key from your Unipile dashboard.</div></div>
+      <span class="pill ${on ? "f-done" : s.error ? "f-action" : ""}">${s.own_key ? "Connected · " + esc(s.key_hint||"") : s.shared ? "Built-in (admin)" : "Not connected"}</span></div>
+      ${s.error && (s.own_key || s.shared) ? `<div class="pill f-action" style="margin-top:10px">Unipile: ${esc(s.error)}</div>` : ""}
+      <div class="row" style="margin-top:12px">
+        <input class="input" type="password" id="iKey" autocomplete="off" style="flex:1;min-width:220px" aria-label="Unipile API key" placeholder="${s.own_key ? "Paste a new key to replace it" : "Paste your Unipile API key"}">
+        <button class="btn primary" id="iSave">${s.own_key ? "Replace key" : "Connect"}</button>${s.own_key ? '<button class="btn ghost" id="iClear">Disconnect</button>' : ""}
+      </div>
+      ${s.webhook_url ? `<details><summary>Webhook (registered automatically)</summary><div class="row" style="margin-top:8px"><input class="input" readonly value="${esc(s.webhook_url)}" style="flex:1;min-width:220px;font:12px var(--mono)" aria-label="Webhook URL" onclick="this.select()"></div>
+        <p class="muted" style="font-size:12px">Events: message.new, relation.new, email.new, email.new.bounce. Only add it by hand if replies stop showing up.</p></details>` : ""}
+      <div id="iMsg" class="msgline">${esc(msg)}</div></div>
+    <div class="grid2">${card("linkedin","in","#0a66c2","LinkedIn","Connection requests and DMs.","Connect LinkedIn")}${card("email","@","#b3261e","Email","Gmail, Outlook or any IMAP mailbox.","Connect mailbox")}</div>
+    <p class="note">Connected accounts belong to you, so any of your strategies can use them. Nothing sends until a strategy picks an account and has prospects.</p>`;
+  const put = async (api_key, btn) => {
+    btn.disabled = true;
+    try { const r = await json("/api/integrations", {api_key}, "PUT"); renderIntg(r, r.warning || (api_key ? "Connected." : "Disconnected.")); }
+    catch(err){ $("iMsg").textContent = "Error: " + err.message; btn.disabled = false; }
+  };
+  $("iSave").onclick = e => { const k = $("iKey").value.trim(); if(k) put(k, e.target); };
+  if(s.own_key) $("iClear").onclick = e => confirm("Disconnect Unipile? Your strategies stop sending until you connect again.") && put("", e.target);
+  $("intgBody").querySelectorAll("[data-connect]").forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try { location.href = (await json("/api/integrations/connect", {kind: b.dataset.connect})).url; }
+    catch(err){ $("iMsg").textContent = "Error: " + err.message; b.disabled = false; }
+  });
 }
 
 const grow = () => { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 220) + "px"; $("sendBtn").disabled = !t.value.trim(); };
@@ -494,6 +554,10 @@ async function start(){
   document.body.classList.remove("out");
   $("meMail").textContent = me.email; $("meAv").textContent = me.email[0].toUpperCase();
   tid = localStorage.tid; loadTenants();
+  if(location.href.includes("integrations")){  // back from Unipile's hosted sign-in
+    const q = new URLSearchParams(location.search + "&" + location.hash.split("?")[1]);
+    showIntg(true, q.get("error_title") ? "Unipile: " + q.get("error_title") : q.get("account_id") ? "Account connected. Pick it on a strategy's Outreach tab." : "");
+  }
 }
 grow(); start();
 </script>

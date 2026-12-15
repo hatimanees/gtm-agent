@@ -1,7 +1,8 @@
 """Thin Unipile v2 client (LinkedIn + email). Spec: https://api.unipile.com/v2/openapi.json
-Each tenant may bring its own Unipile API key (stored Fernet-encrypted in gtm.tenants); calls resolve the key and
-sender accounts from db.current_tenant, falling back to the shared UNIPILE_API_KEY."""
+Each user connects their own Unipile API key on the Integrations page (Fernet-encrypted in gtm.users); each strategy
+(tenant) picks which of those accounts it sends from. Only admins' strategies may fall back to the shared UNIPILE_API_KEY."""
 import base64
+import datetime as dt
 import functools
 import hashlib
 import os
@@ -30,21 +31,28 @@ def encrypt(key: str) -> str:
 
 
 def _cfg() -> dict:
-    """Current tenant's Unipile settings ({} = no tenant / shared key, first running accounts)."""
+    """Current tenant's Unipile settings: its owner's key (else a legacy per-strategy key) and its chosen accounts.
+    {} = no tenant (shared key)."""
     # ponytail: one DB read per Unipile call; cache per tick if that ever shows up in latency.
     tid = db.current_tenant.get(None)
-    rows = db.q("select unipile_key_enc, unipile_linkedin_account, unipile_email_account, "
-                "exists (select 1 from gtm.users u where u.id = t.owner_id and u.is_admin) shared_ok from gtm.tenants t where id=%s",
-                (tid,)) if tid else []
+    rows = db.q("select coalesce(u.unipile_key_enc, t.unipile_key_enc) unipile_key_enc, t.unipile_linkedin_account, "
+                "t.unipile_email_account, coalesce(u.is_admin, false) shared_ok "
+                "from gtm.tenants t left join gtm.users u on u.id = t.owner_id where t.id=%s", (tid,)) if tid else []
     return rows[0] if rows else {}
+
+
+def user_cfg(uid) -> dict:
+    """A user's own integration (the Integrations page): their key, or the shared one if they're an admin."""
+    rows = db.q("select unipile_key_enc, is_admin shared_ok from gtm.users where id=%s", (uid,))
+    return rows[0] if rows else {"shared_ok": False}
 
 
 def _key(cfg: dict) -> str:
     enc = cfg.get("unipile_key_enc")
     if enc:
         return _fernet().decrypt(enc.encode()).decode()
-    if cfg and not cfg.get("shared_ok"):  # open sign-up: only admins' companies may send from the shared accounts
-        raise RuntimeError("No Unipile key yet. Paste your Unipile API key on the Outreach tab to connect LinkedIn and email.")
+    if cfg and not cfg.get("shared_ok"):  # open sign-up: only admins may send from the shared accounts
+        raise RuntimeError("Unipile isn't connected. Add your Unipile API key on the Integrations page.")
     return os.environ["UNIPILE_API_KEY"]
 
 
@@ -67,13 +75,11 @@ def running(key: str) -> tuple:
 
 
 def _pick(accts, cfg: dict) -> dict:
-    """The tenant's chosen account per kind; else the first running one. A chosen account that stopped running is
-    NOT silently swapped for another: it's missing, so sends fail loudly and get flagged."""
+    """The strategy's chosen account per kind. Nothing is used by default: no choice (or a chosen account that stopped
+    running) means that channel is missing, so sends fail loudly and get flagged."""
     out = {}
     for kind in KINDS:
-        mine = [a for a in accts if _kind(a) == kind]
-        chosen = cfg.get(f"unipile_{kind}_account")
-        a = next((a for a in mine if a["id"] == chosen), None) if chosen else (mine[0] if mine else None)
+        a = next((a for a in accts if _kind(a) == kind and a["id"] == cfg.get(f"unipile_{kind}_account")), None)
         if a:
             out[kind] = a
     return out
@@ -85,10 +91,11 @@ def accounts() -> dict:
     return _pick(running(_key(cfg)), cfg)
 
 
-def settings() -> dict:
-    """What the dashboard shows. Never returns the key itself, only its last 4 chars."""
-    cfg = _cfg()
-    out = {"own_key": bool(cfg.get("unipile_key_enc")), "key_hint": None, "accounts": [], "error": None,
+def settings(cfg: dict | None = None) -> dict:
+    """What the dashboard shows (current strategy, or a user_cfg()). Never returns the key itself, only its last 4 chars."""
+    cfg = _cfg() if cfg is None else cfg
+    out = {"own_key": bool(cfg.get("unipile_key_enc")), "shared": not cfg.get("unipile_key_enc") and bool(cfg.get("shared_ok")),
+           "key_hint": None, "accounts": [], "error": None,
            **{f"{k}_account": cfg.get(f"unipile_{k}_account") for k in KINDS}}
     try:
         key = _key(cfg)
@@ -104,8 +111,15 @@ def settings() -> dict:
 def acc(kind: str) -> str:
     a = accounts().get(kind)
     if not a:
-        raise RuntimeError(f"no running {kind} account connected in Unipile")
+        raise RuntimeError(f"no {kind} account selected for this strategy (pick one on its Outreach tab), or it stopped running in Unipile")
     return a["id"]
+
+
+def connect_link(key: str, kind: str, redirect: str) -> str:
+    """Unipile's hosted sign-in, so a user adds a LinkedIn account or mailbox to their own Unipile without leaving us."""
+    exp = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    providers = ["linkedin"] if kind == "linkedin" else ["google", "outlook", "imap"]
+    return call("POST", "/auth/link", key=key, json={"expires_on": exp, "redirect_uri": redirect, "providers": providers})["link"]
 
 
 def li_public_id(url: str) -> str | None:
@@ -178,7 +192,8 @@ if __name__ == "__main__":
     enc = encrypt("sk_live_abc")
     assert enc != "sk_live_abc" and _key({"unipile_key_enc": enc}) == "sk_live_abc"
     li1, li2, gm = ({"id": "L1", "provider": "linkedin"}, {"id": "L2", "provider": "linkedin"}, {"id": "G", "provider": "google"})
-    assert _pick([li1, li2, gm], {}) == {"linkedin": li1, "email": gm}
+    assert _pick([li1, li2, gm], {}) == {}  # nothing is used until the strategy picks it
+    assert _pick([li1, li2, gm], {"unipile_email_account": "G"}) == {"email": gm}
     assert _pick([li1, li2, gm], {"unipile_linkedin_account": "L2"})["linkedin"] == li2
     assert "linkedin" not in _pick([li1, gm], {"unipile_linkedin_account": "gone"})  # never falls back to someone else's account
     assert li_public_id("https://www.linkedin.com/in/mohd-saayem/") == "mohd-saayem"

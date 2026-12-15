@@ -184,3 +184,8 @@ create table if not exists gtm.sessions (
 alter table gtm.tenants add column if not exists owner_id uuid references gtm.users on delete cascade;
 -- Admins signed up with the access code (APP_PASSWORD): only their companies may use the shared Unipile key.
 alter table gtm.users add column if not exists is_admin boolean not null default false;
+
+-- Integrations: each user connects their own Unipile key once; strategies only pick accounts from it.
+alter table gtm.users add column if not exists unipile_key_enc text;
+update gtm.users u set unipile_key_enc = t.unipile_key_enc from gtm.tenants t
+  where t.owner_id = u.id and t.unipile_key_enc is not null and u.unipile_key_enc is null;

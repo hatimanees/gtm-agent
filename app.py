@@ -190,58 +190,87 @@ async def upload(tid: str, file: UploadFile = File(...), request_id: str | None 
 # ---------------------------------------------------------------- outreach
 
 class UnipileSettings(BaseModel):
-    api_key: str | None = None           # "" = remove, back to the shared key
-    linkedin_account: str | None = None  # "" = first running account
+    linkedin_account: str | None = None  # "" = none: that channel is off for this strategy
     email_account: str | None = None
 
 
-def _unipile_settings(tid: str) -> dict:
-    """settings() plus the webhook URL to paste into this key's Unipile dashboard (own key -> tenant-scoped URL)."""
-    s, url = unipile.settings(), os.environ.get("PUBLIC_URL")
-    s["webhook_url"] = f"{url}/api/webhooks/unipile?token={TICK_TOKEN}" + (f"&tenant={tid}" if s["own_key"] else "")         if url and TICK_TOKEN else None
+class Integration(BaseModel):
+    api_key: str  # "" = disconnect
+
+
+def _hook_url(uid) -> str | None:
+    url = os.environ.get("PUBLIC_URL")
+    return f"{url}/api/webhooks/unipile?token={TICK_TOKEN}&user={uid}" if url and TICK_TOKEN else None
+
+
+def _integration(uid) -> dict:
+    s = unipile.settings(unipile.user_cfg(uid))
+    s["webhook_url"] = _hook_url(uid) if s["own_key"] else None
     return s
+
+
+@app.get("/api/integrations")
+def get_integrations():
+    return _integration(current_user.get())
+
+
+@app.put("/api/integrations")
+def set_integrations(body: Integration):
+    uid, key, warning = current_user.get(), body.api_key.strip(), None
+    if key:
+        try:
+            unipile.running.__wrapped__(key)  # validate against Unipile before storing
+        except Exception as e:
+            raise HTTPException(400, f"Unipile rejected that key: {e}")
+        try:
+            enc = unipile.encrypt(key)
+        except RuntimeError as e:
+            raise HTTPException(500, str(e))
+    db.q("update gtm.users set unipile_key_enc=%s where id=%s", (enc if key else None, uid))
+    # old picks belong to the old key; legacy per-strategy keys give way to the account-level one
+    db.q("update gtm.tenants set unipile_key_enc=null, unipile_linkedin_account=null, unipile_email_account=null where owner_id=%s", (uid,))
+    if key:
+        try:
+            if _hook_url(uid):
+                unipile.ensure_webhook(_hook_url(uid))
+            else:
+                warning = "Connected. PUBLIC_URL/TICK_TOKEN aren't set, so no webhook: replies are picked up by the hourly sync."
+        except Exception as e:
+            warning = f"Connected, but webhook registration failed ({e}); replies will be picked up by the hourly sync instead."
+    return {**_integration(uid), "warning": warning}
+
+
+class Connect(BaseModel):
+    kind: str
+
+
+@app.post("/api/integrations/connect")
+def connect_account(body: Connect, request: Request):
+    if body.kind not in unipile.KINDS:
+        raise HTTPException(400, "kind must be linkedin or email")
+    cfg = unipile.user_cfg(current_user.get())
+    try:
+        key = unipile._key(cfg)
+        base = os.environ.get("PUBLIC_URL") or str(request.base_url).rstrip("/")
+        return {"url": unipile.connect_link(key, body.kind, f"{base}/#integrations")}
+    except Exception as e:
+        raise HTTPException(400, str(e)[:300])
 
 
 @app.get("/api/tenants/{tid}/unipile")
 def get_unipile(tid: str):
     _tenant(tid)
-    return _unipile_settings(tid)
+    return unipile.settings()
 
 
 @app.put("/api/tenants/{tid}/unipile")
 def set_unipile(tid: str, body: UnipileSettings):
     _tenant(tid)
-    upd, warning = {}, None
-    if body.api_key is not None:
-        key = body.api_key.strip()
-        if key:
-            try:
-                unipile.running.__wrapped__(key)  # validate against Unipile before storing
-            except Exception as e:
-                raise HTTPException(400, f"Unipile rejected that key: {e}")
-            try:
-                upd["unipile_key_enc"] = unipile.encrypt(key)
-            except RuntimeError as e:
-                raise HTTPException(500, str(e))
-        else:
-            upd["unipile_key_enc"] = None
-        upd.update(unipile_linkedin_account=None, unipile_email_account=None)  # old picks belong to the old key
-    for kind in unipile.KINDS:
-        v = getattr(body, f"{kind}_account")
-        if v is not None:
-            upd[f"unipile_{kind}_account"] = v or None
+    upd = {f"unipile_{k}_account": getattr(body, f"{k}_account") or None
+           for k in unipile.KINDS if getattr(body, f"{k}_account") is not None}
     if upd:
         db.q(f"update gtm.tenants set {', '.join(f'{c} = %s' for c in upd)} where id = %s", [*upd.values(), tid])
-    url = os.environ.get("PUBLIC_URL")
-    if upd.get("unipile_key_enc"):
-        if url and TICK_TOKEN:
-            try:
-                unipile.ensure_webhook(f"{url}/api/webhooks/unipile?token={TICK_TOKEN}&tenant={tid}")
-            except Exception as e:
-                warning = f"Key saved, but webhook registration failed ({e}); replies will be picked up by the hourly sync instead."
-        else:
-            warning = "Key saved. PUBLIC_URL/TICK_TOKEN aren't set, so no webhook: replies are picked up by the hourly sync."
-    return {**_unipile_settings(tid), "warning": warning}
+    return unipile.settings()
 
 
 @app.post("/api/tenants/{tid}/prospects")
@@ -321,8 +350,8 @@ def tick(bg: BackgroundTasks):
 
 
 @app.post("/api/webhooks/unipile")
-async def unipile_webhook(request: Request, bg: BackgroundTasks, tenant: str | None = None):
-    bg.add_task(outreach.on_webhook, await request.json(), tenant)
+async def unipile_webhook(request: Request, bg: BackgroundTasks, tenant: str | None = None, user: str | None = None):
+    bg.add_task(outreach.on_webhook, await request.json(), tenant, user)
     return {"ok": True}
 
 
