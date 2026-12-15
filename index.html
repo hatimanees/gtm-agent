@@ -395,38 +395,55 @@ async function loadIntg(msg=""){
   try { renderIntg(await api("/api/integrations"), msg); } catch(err){ $("intgBody").innerHTML = `<h1>Integrations</h1><p class="auth-err">${esc(err.message)}</p>`; }
 }
 function renderIntg(s, msg=""){
-  const on = (s.own_key || s.shared) && !s.error;
+  const on = s.keys.some(k => !k.error), keyName = id => { const k = s.keys.find(k => k.id === id); return k ? (k.label || "Key " + k.hint) : ""; };
+  const owner = a => s.keys.find(k => k.accounts.some(x => x.id === a.id));
   const list = kind => { const a = s.accounts.filter(a=>a.kind===kind);
-    return a.length ? a.map(a=>`<div class="acct"><span>${esc(a.name||a.id)}</span><span class="pill" style="flex:none">${esc(prov(a.provider))}</span><span class="pill f-done" style="flex:none">Running</span></div>`).join("")
+    return a.length ? a.map(a=>`<div class="acct"><span>${esc(a.name||a.id)}</span>${s.keys.length>1 ? `<span class="pill" style="flex:none">${esc(keyName(owner(a)?.id))}</span>` : ""}<span class="pill" style="flex:none">${esc(prov(a.provider))}</span><span class="pill f-done" style="flex:none">Running</span></div>`).join("")
       : `<p class="muted" style="margin-top:4px">${on ? "None connected yet." : "Connect Unipile first."}</p>`; };
+  const pick = kind => s.keys.length > 1 ? `<select class="input" data-key="${kind}" aria-label="Unipile key" style="height:28px;font-size:12px;max-width:140px">${s.keys.filter(k=>k.id!=="shared").map(k=>`<option value="${esc(k.id)}">${esc(keyName(k.id))}</option>`).join("")}</select>` : "";
   const card = (kind, mono, color, name, blurb, cta) => `<div class="card"><div class="prov"><span class="tile" style="background:${color}">${mono}</span>
       <div style="flex:1;min-width:0"><h3>${name}</h3><div class="muted" style="font-size:12.5px">${blurb}</div></div>
-      <button class="btn sm" data-connect="${kind}" ${on?"":"disabled"}>${I.plus}${cta}</button></div>
+      ${pick(kind)}<button class="btn sm" data-connect="${kind}" ${on?"":"disabled"}>${I.plus}${cta}</button></div>
       <div style="margin-top:10px">${list(kind)}</div></div>`;
+  const keyRow = k => k.id === "shared" ? `<div class="acct"><span><b style="font-weight:600">Built-in Unipile</b> <span class="muted">· admin only</span></span><span class="pill f-done" style="flex:none">Connected</span></div>` : `
+    <div style="border-top:1px solid var(--line-2);padding:12px 0 2px">
+      <div class="row"><b style="font-weight:600">${esc(k.label || "Unipile key")}</b><span class="muted" style="font:12px var(--mono)">${esc(k.hint)}</span>
+        <span class="pill ${k.error ? "f-action" : "f-done"}">${k.error ? "Key error" : k.accounts.length + " account" + (k.accounts.length===1?"":"s")}</span>
+        <span class="pill ${k.webhook_error ? "f-info" : "f-done"}">${k.webhook_error ? "Webhook not set" : "Webhook on"}</span>
+        <button class="btn ghost sm" style="margin-left:auto" data-rm="${esc(k.id)}">Remove</button></div>
+      ${k.error ? `<p class="auth-err" style="margin-top:6px">${esc(k.error)}</p>` : ""}
+      ${k.webhook_error ? `<p class="muted" style="font-size:12.5px;margin-top:6px">${esc(k.webhook_error)}</p>
+        <div class="row" style="margin-top:8px"><button class="btn sm" data-retry="${esc(k.id)}">Retry webhook</button><button class="btn ghost sm" data-manual="${esc(k.id)}">I added it by hand</button></div>` : ""}
+    </div>`;
   $("intgBody").innerHTML = `<h1>Integrations</h1><p>Connect the accounts your strategies send from. Each strategy then picks which ones to use on its Outreach tab.</p>
     <div class="card"><div class="prov"><span class="tile" style="background:#0b0b0c">U</span>
-      <div style="flex:1;min-width:0"><h3>Unipile</h3><div class="muted" style="font-size:12.5px">Your Unipile account powers LinkedIn and email sending. Get the API key from your Unipile dashboard.</div></div>
-      <span class="pill ${on ? "f-done" : s.error ? "f-action" : ""}">${s.own_key ? "Connected · " + esc(s.key_hint||"") : s.shared ? "Built-in (admin)" : "Not connected"}</span></div>
-      ${s.error && (s.own_key || s.shared) ? `<div class="pill f-action" style="margin-top:10px">Unipile: ${esc(s.error)}</div>` : ""}
+      <div style="flex:1;min-width:0"><h3>Unipile</h3><div class="muted" style="font-size:12.5px">Powers LinkedIn and email sending. Add one key per Unipile workspace; get it from your Unipile dashboard.</div></div>
+      <span class="pill ${on ? "f-done" : ""}">${s.keys.length ? s.keys.length + " connected" : "Not connected"}</span></div>
+      <div style="margin-top:10px">${s.keys.map(keyRow).join("")}</div>
       <div class="row" style="margin-top:12px">
-        <input class="input" type="password" id="iKey" autocomplete="off" style="flex:1;min-width:220px" aria-label="Unipile API key" placeholder="${s.own_key ? "Paste a new key to replace it" : "Paste your Unipile API key"}">
-        <button class="btn primary" id="iSave">${s.own_key ? "Replace key" : "Connect"}</button>${s.own_key ? '<button class="btn ghost" id="iClear">Disconnect</button>' : ""}
+        <input class="input" id="iLabel" autocomplete="off" style="width:180px" aria-label="Name for this key" placeholder="Name (optional)">
+        <input class="input" type="password" id="iKey" autocomplete="off" style="flex:1;min-width:200px" aria-label="Unipile API key" placeholder="${s.keys.some(k=>k.id!=="shared") ? "Paste another Unipile API key" : "Paste your Unipile API key"}">
+        <button class="btn primary" id="iSave">${s.keys.some(k=>k.id!=="shared") ? "Add key" : "Connect"}</button>
       </div>
-      ${s.webhook_url ? `<details><summary>Webhook (registered automatically)</summary><div class="row" style="margin-top:8px"><input class="input" readonly value="${esc(s.webhook_url)}" style="flex:1;min-width:220px;font:12px var(--mono)" aria-label="Webhook URL" onclick="this.select()"></div>
-        <p class="muted" style="font-size:12px">Events: message.new, relation.new, email.new, email.new.bounce. Only add it by hand if replies stop showing up.</p></details>` : ""}
+      ${s.webhook_url ? `<details><summary>Webhook URL (to add by hand if needed)</summary><div class="row" style="margin-top:8px"><input class="input" readonly value="${esc(s.webhook_url)}" style="flex:1;min-width:220px;font:12px var(--mono)" aria-label="Webhook URL" onclick="this.select()"><button class="btn sm" id="iCopy">Copy</button></div>
+        <p class="muted" style="font-size:12px">In Unipile: Webhooks, add endpoint, events message.new, relation.new, email.new, email.new.bounce.</p></details>` : ""}
       <div id="iMsg" class="msgline">${esc(msg)}</div></div>
     <div class="grid2">${card("linkedin","in","#0a66c2","LinkedIn","Connection requests and DMs.","Connect LinkedIn")}${card("email","@","#b3261e","Email","Gmail, Outlook or any IMAP mailbox.","Connect mailbox")}</div>
     <p class="note">Connected accounts belong to you, so any of your strategies can use them. Nothing sends until a strategy picks an account and has prospects.</p>`;
-  const put = async (api_key, btn) => {
+  const go = async (btn, path, body, method="POST", done="") => {
     btn.disabled = true;
-    try { const r = await json("/api/integrations", {api_key}, "PUT"); renderIntg(r, r.warning || (api_key ? "Connected." : "Disconnected.")); }
+    try { renderIntg(await json(path, body, method), done); }
     catch(err){ $("iMsg").textContent = "Error: " + err.message; btn.disabled = false; }
   };
-  $("iSave").onclick = e => { const k = $("iKey").value.trim(); if(k) put(k, e.target); };
-  if(s.own_key) $("iClear").onclick = e => confirm("Disconnect Unipile? Your strategies stop sending until you connect again.") && put("", e.target);
-  $("intgBody").querySelectorAll("[data-connect]").forEach(b => b.onclick = async () => {
-    b.disabled = true;
-    try { location.href = (await json("/api/integrations/connect", {kind: b.dataset.connect})).url; }
+  $("iSave").onclick = e => { const k = $("iKey").value.trim(); if(k) go(e.target, "/api/integrations/keys", {api_key:k, label:$("iLabel").value.trim()||null}, "POST", "Key added."); };
+  if(s.webhook_url) $("iCopy").onclick = () => navigator.clipboard.writeText(s.webhook_url).then(() => $("iMsg").textContent = "Webhook URL copied.");
+  const q = sel => $("intgBody").querySelectorAll(sel);
+  q("[data-rm]").forEach(b => b.onclick = () => confirm("Remove this Unipile key? Strategies using its accounts stop sending on them.") && go(b, `/api/integrations/keys/${b.dataset.rm}`, {}, "DELETE", "Key removed."));
+  q("[data-retry]").forEach(b => b.onclick = () => go(b, `/api/integrations/keys/${b.dataset.retry}/webhook`, {}, "POST", "Retried."));
+  q("[data-manual]").forEach(b => b.onclick = () => go(b, `/api/integrations/keys/${b.dataset.manual}/webhook?manual=true`, {}, "POST", "Marked as added."));
+  q("[data-connect]").forEach(b => b.onclick = async () => {
+    b.disabled = true; const sel = $("intgBody").querySelector(`[data-key=${b.dataset.connect}]`);
+    try { location.href = (await json("/api/integrations/connect", {kind: b.dataset.connect, key_id: sel?.value || null})).url; }
     catch(err){ $("iMsg").textContent = "Error: " + err.message; b.disabled = false; }
   });
 }

@@ -194,8 +194,9 @@ class UnipileSettings(BaseModel):
     email_account: str | None = None
 
 
-class Integration(BaseModel):
-    api_key: str  # "" = disconnect
+class NewKey(BaseModel):
+    api_key: str
+    label: str | None = None
 
 
 def _hook_url(uid) -> str | None:
@@ -204,9 +205,30 @@ def _hook_url(uid) -> str | None:
 
 
 def _integration(uid) -> dict:
-    s = unipile.settings(unipile.user_cfg(uid))
-    s["webhook_url"] = _hook_url(uid) if s["own_key"] else None
-    return s
+    return {**unipile.settings(unipile.user_cfg(uid)), "webhook_url": _hook_url(uid)}
+
+
+def _own_key(kid: str) -> dict:
+    rows = db.q("select * from gtm.unipile_keys where id=%s and user_id=%s", (kid, current_user.get()))
+    if not rows:
+        raise HTTPException(404, "no such Unipile key")
+    return rows[0]
+
+
+def _register_webhook(row: dict) -> str | None:
+    """Register replies webhook under this key; remember (and return) why it failed, if it did."""
+    uid, err = row["user_id"], None
+    try:
+        if not _hook_url(uid):
+            raise RuntimeError("PUBLIC_URL/TICK_TOKEN aren't set")
+        unipile.ensure_webhook(_hook_url(uid), unipile._fernet().decrypt(row["key_enc"].encode()).decode())
+    except Exception as e:
+        err = str(e)[:400]
+        if "service API key" in err or "insufficient_permissions" in err:
+            err = ("This key can't manage webhooks (Unipile needs a service API key for that). Add the webhook URL by hand "
+                   "in your Unipile dashboard, or use a service key. Until then replies are picked up by the hourly sync.")
+    db.q("update gtm.unipile_keys set webhook_error=%s where id=%s", (err, row["id"]))
+    return err
 
 
 @app.get("/api/integrations")
@@ -214,43 +236,60 @@ def get_integrations():
     return _integration(current_user.get())
 
 
-@app.put("/api/integrations")
-def set_integrations(body: Integration):
-    uid, key, warning = current_user.get(), body.api_key.strip(), None
-    if key:
-        try:
-            unipile.running.__wrapped__(key)  # validate against Unipile before storing
-        except Exception as e:
-            raise HTTPException(400, f"Unipile rejected that key: {e}")
-        try:
-            enc = unipile.encrypt(key)
-        except RuntimeError as e:
-            raise HTTPException(500, str(e))
-    db.q("update gtm.users set unipile_key_enc=%s where id=%s", (enc if key else None, uid))
-    # old picks belong to the old key; legacy per-strategy keys give way to the account-level one
-    db.q("update gtm.tenants set unipile_key_enc=null, unipile_linkedin_account=null, unipile_email_account=null where owner_id=%s", (uid,))
-    if key:
-        try:
-            if _hook_url(uid):
-                unipile.ensure_webhook(_hook_url(uid))
-            else:
-                warning = "Connected. PUBLIC_URL/TICK_TOKEN aren't set, so no webhook: replies are picked up by the hourly sync."
-        except Exception as e:
-            warning = f"Connected, but webhook registration failed ({e}); replies will be picked up by the hourly sync instead."
-    return {**_integration(uid), "warning": warning}
+@app.post("/api/integrations/keys")
+def add_key(body: NewKey):
+    uid, key = current_user.get(), body.api_key.strip()
+    if not key:
+        raise HTTPException(400, "paste a Unipile API key")
+    try:
+        accts = unipile.running.__wrapped__(key)  # validate against Unipile before storing
+    except Exception as e:
+        raise HTTPException(400, f"Unipile rejected that key: {e}")
+    try:
+        enc = unipile.encrypt(key)
+    except RuntimeError as e:
+        raise HTTPException(500, str(e))
+    label = (body.label or "").strip() or next((a.get("name") for a in accts if a.get("name")), None)
+    row = db.q("insert into gtm.unipile_keys (user_id, key_enc, label) values (%s,%s,%s) returning *", (uid, enc, label))[0]
+    _register_webhook(row)
+    return _integration(uid)
+
+
+@app.delete("/api/integrations/keys/{kid}")
+def remove_key(kid: str):
+    row = _own_key(kid)
+    try:
+        gone = [a["id"] for a in unipile.running.__wrapped__(unipile._fernet().decrypt(row["key_enc"].encode()).decode())]
+    except Exception:
+        gone = []
+    for kind in unipile.KINDS:  # strategies stop using this key's accounts
+        db.q(f"update gtm.tenants set unipile_{kind}_account=null where owner_id=%s and unipile_{kind}_account = any(%s)", (row["user_id"], gone))
+    db.q("delete from gtm.unipile_keys where id=%s", (kid,))
+    return _integration(row["user_id"])
+
+
+@app.post("/api/integrations/keys/{kid}/webhook")
+def retry_webhook(kid: str, manual: bool = False):
+    row = _own_key(kid)
+    if manual:  # the user added the URL in Unipile's dashboard themselves
+        db.q("update gtm.unipile_keys set webhook_error=null where id=%s", (kid,))
+    else:
+        _register_webhook(row)
+    return _integration(row["user_id"])
 
 
 class Connect(BaseModel):
     kind: str
+    key_id: str | None = None
 
 
 @app.post("/api/integrations/connect")
 def connect_account(body: Connect, request: Request):
     if body.kind not in unipile.KINDS:
         raise HTTPException(400, "kind must be linkedin or email")
-    cfg = unipile.user_cfg(current_user.get())
     try:
-        key = unipile._key(cfg)
+        pairs = unipile._keys(unipile.user_cfg(current_user.get()))
+        key = next((k for r, k in pairs if str(r["id"]) == body.key_id), pairs[0][1])
         base = os.environ.get("PUBLIC_URL") or str(request.base_url).rstrip("/")
         return {"url": unipile.connect_link(key, body.kind, f"{base}/#integrations")}
     except Exception as e:

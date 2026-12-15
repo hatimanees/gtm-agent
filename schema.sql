@@ -187,5 +187,13 @@ alter table gtm.users add column if not exists is_admin boolean not null default
 
 -- Integrations: each user connects their own Unipile key once; strategies only pick accounts from it.
 alter table gtm.users add column if not exists unipile_key_enc text;
-update gtm.users u set unipile_key_enc = t.unipile_key_enc from gtm.tenants t
-  where t.owner_id = u.id and t.unipile_key_enc is not null and u.unipile_key_enc is null;
+
+-- A user may connect several Unipile keys (e.g. one per client). Old single-key columns fold into this table.
+create table if not exists gtm.unipile_keys (id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references gtm.users on delete cascade, key_enc text not null, label text, webhook_error text,
+  created_at timestamptz not null default now());
+insert into gtm.unipile_keys (user_id, key_enc) select id, unipile_key_enc from gtm.users where unipile_key_enc is not null;
+update gtm.users set unipile_key_enc = null where unipile_key_enc is not null;
+insert into gtm.unipile_keys (user_id, key_enc, label) select owner_id, unipile_key_enc, name from gtm.tenants
+  where owner_id is not null and unipile_key_enc is not null;
+update gtm.tenants set unipile_key_enc = null where owner_id is not null and unipile_key_enc is not null;
