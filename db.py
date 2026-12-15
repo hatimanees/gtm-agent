@@ -15,7 +15,7 @@ load_dotenv(r"C:\env\.env")
 load_dotenv(Path(__file__).with_name(".env"), override=True)  # project overrides (SUPABASE_DB_URL etc.)
 
 SCHEMA = "gtm"
-HIDDEN = {"tenants", "chat_messages", "dashboard_cards", "asset_files"}  # agent never reads/writes these directly
+HIDDEN = {"tenants", "chat_messages", "dashboard_cards", "asset_files", "users", "sessions"}  # agent never reads/writes these directly
 ENGINE_OWNED = {"prospects", "touches"}  # readable, but only the outreach engine writes them (see outreach.update_outreach)
 READONLY_COLS = {"id", "tenant_id", "created_at", "updated_at"}
 

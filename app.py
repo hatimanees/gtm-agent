@@ -1,5 +1,7 @@
 """Server: chat, assets, data and outreach per tenant.  Local: python app.py   Hosted: uvicorn app:app"""
-import base64
+import contextvars
+import hashlib
+import hmac
 import os
 import secrets
 import threading
@@ -9,7 +11,7 @@ from pathlib import Path
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 import agent
@@ -23,10 +25,31 @@ db.migrate()
 
 DATA_TABLES = ["company_profiles", "competitors", "icps", "personas", "strategies",
                "asset_requests", "assets", "knowledge"]
-PASSWORD = os.environ.get("APP_PASSWORD")      # basic auth for the dashboard + API (any username)
+ADMIN_CODE = os.environ.get("APP_PASSWORD")    # optional at sign-up: makes the account admin (shared Unipile key, legacy companies)
 TICK_TOKEN = os.environ.get("TICK_TOKEN", "")  # shared secret for cron + webhook URLs
 OPEN_PATHS = ("/healthz", "/api/tick", "/api/webhooks/")
+PUBLIC = {"/", "/healthz", "/api/auth/signup", "/api/auth/login", "/api/auth/logout"}
+SESSION_DAYS = 30
 TENANT_COLS = "id, name, website, created_at"   # never select * : tenants holds the encrypted Unipile key
+
+
+current_user: contextvars.ContextVar[str] = contextvars.ContextVar("current_user")
+
+
+def _hash(pw: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    return salt.hex() + ":" + hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1).hex()
+
+
+def _check(pw: str, stored: str) -> bool:
+    salt, _ = stored.split(":", 1)
+    return hmac.compare_digest(_hash(pw, bytes.fromhex(salt)), stored)
+
+
+def _session_user(token: str) -> str | None:
+    r = db.q("select user_id from gtm.sessions where token=%s and created_at > now() - make_interval(days => %s)",
+             (token, SESSION_DAYS)) if token else []
+    return str(r[0]["user_id"]) if r else None
 
 
 @app.middleware("http")
@@ -35,14 +58,68 @@ async def auth(request: Request, call_next):
     if path.startswith(OPEN_PATHS[1:]):
         if not TICK_TOKEN or not secrets.compare_digest(request.query_params.get("token", ""), TICK_TOKEN):
             return Response("bad token", 401)
-    elif PASSWORD and path != "/healthz":
-        try:
-            given = base64.b64decode(request.headers.get("authorization", "").removeprefix("Basic ")).decode().split(":", 1)[1]
-        except Exception:
-            given = ""
-        if not secrets.compare_digest(given, PASSWORD):
-            return Response("login required", 401, {"WWW-Authenticate": 'Basic realm="gtm-agent"'})
+    elif path not in PUBLIC:
+        uid = await run_in_threadpool(_session_user, request.cookies.get("session", ""))
+        if not uid:
+            return JSONResponse({"detail": "sign in required"}, 401)
+        current_user.set(uid)
     return await call_next(request)
+
+
+# ---------------------------------------------------------------- accounts
+
+class Creds(BaseModel):
+    email: str
+    password: str
+    access_code: str | None = None
+
+
+def _start_session(uid: str, request: Request) -> Response:
+    token = secrets.token_urlsafe(32)
+    db.q("insert into gtm.sessions (token, user_id) values (%s, %s)", (token, uid))
+    r = JSONResponse({"ok": True})
+    r.set_cookie("session", token, max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax",
+                 secure=request.headers.get("x-forwarded-proto", request.url.scheme) == "https")
+    return r
+
+
+@app.post("/api/auth/signup")
+def signup(c: Creds, request: Request):
+    email = c.email.strip().lower()
+    admin = bool(ADMIN_CODE and c.access_code and secrets.compare_digest(c.access_code, ADMIN_CODE))
+    if c.access_code and not admin:
+        raise HTTPException(403, "Wrong access code (leave it empty if you don't have one)")
+    if "@" not in email or len(c.password) < 8:
+        raise HTTPException(400, "Use a valid email and a password of at least 8 characters")
+    u = db.q("insert into gtm.users (email, pw_hash, is_admin) values (%s, %s, %s) on conflict (email) do nothing returning id",
+             (email, _hash(c.password), admin))
+    if not u:
+        raise HTTPException(409, "An account with that email already exists")
+    uid = str(u[0]["id"])
+    if admin:  # companies made before accounts existed go to the admin
+        db.q("update gtm.tenants set owner_id=%s where owner_id is null", (uid,))
+    return _start_session(uid, request)
+
+
+@app.post("/api/auth/login")
+def login(c: Creds, request: Request):
+    u = db.q("select id, pw_hash from gtm.users where email=%s", (c.email.strip().lower(),))
+    if not u or not _check(c.password, u[0]["pw_hash"]):
+        raise HTTPException(401, "Wrong email or password")
+    return _start_session(str(u[0]["id"]), request)
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request):
+    db.q("delete from gtm.sessions where token=%s", (request.cookies.get("session", ""),))
+    r = JSONResponse({"ok": True})
+    r.delete_cookie("session")
+    return r
+
+
+@app.get("/api/me")
+def me():
+    return db.q("select email, is_admin from gtm.users where id=%s", (current_user.get(),))[0]
 
 
 class NewTenant(BaseModel):
@@ -55,7 +132,7 @@ class Chat(BaseModel):
 
 
 def _tenant(tid: str):
-    if not db.q("select 1 from gtm.tenants where id=%s", (tid,)):
+    if not db.q("select 1 from gtm.tenants where id=%s and owner_id=%s", (tid, current_user.get())):
         raise HTTPException(404, "tenant not found")
     db.current_tenant.set(tid)
 
@@ -72,12 +149,13 @@ def healthz():
 
 @app.get("/api/tenants")
 def list_tenants():
-    return db.q(f"select {TENANT_COLS} from gtm.tenants order by created_at desc")
+    return db.q(f"select {TENANT_COLS} from gtm.tenants where owner_id=%s order by created_at desc", (current_user.get(),))
 
 
 @app.post("/api/tenants")
 def create_tenant(t: NewTenant):
-    return db.q(f"insert into gtm.tenants (name, website) values (%s, %s) returning {TENANT_COLS}", (t.name, t.website))[0]
+    return db.q(f"insert into gtm.tenants (name, website, owner_id) values (%s, %s, %s) returning {TENANT_COLS}",
+                (t.name, t.website, current_user.get()))[0]
 
 
 @app.get("/api/tenants/{tid}/chat")
@@ -204,8 +282,15 @@ def cards(tid: str):
     return out
 
 
+def _own_prospect(pid: str):
+    if not db.q("select 1 from gtm.prospects p join gtm.tenants t on t.id=p.tenant_id where p.id=%s and t.owner_id=%s",
+                (pid, current_user.get())):
+        raise HTTPException(404)
+
+
 @app.get("/api/prospects/{pid}")
 def prospect(pid: str):
+    _own_prospect(pid)
     p = db.q("select * from gtm.prospects where id=%s", (pid,))
     if not p:
         raise HTTPException(404)
@@ -220,6 +305,7 @@ class Op(BaseModel):
 def prospect_op(pid: str, body: Op, bg: BackgroundTasks):
     sets = {"pause": "paused = true", "resume": "paused = false, next_action_at = least(next_action_at, now())",
             "resolve": "flag_level = null, flag_reason = null", "run": "next_action_at = now()"}
+    _own_prospect(pid)
     if body.op not in sets:
         raise HTTPException(400, "unknown op")
     db.q(f"update gtm.prospects set {sets[body.op]}, updated_at = now() where id=%s", (pid,))

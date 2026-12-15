@@ -33,14 +33,19 @@ def _cfg() -> dict:
     """Current tenant's Unipile settings ({} = no tenant / shared key, first running accounts)."""
     # ponytail: one DB read per Unipile call; cache per tick if that ever shows up in latency.
     tid = db.current_tenant.get(None)
-    rows = db.q("select unipile_key_enc, unipile_linkedin_account, unipile_email_account from gtm.tenants where id=%s",
+    rows = db.q("select unipile_key_enc, unipile_linkedin_account, unipile_email_account, "
+                "exists (select 1 from gtm.users u where u.id = t.owner_id and u.is_admin) shared_ok from gtm.tenants t where id=%s",
                 (tid,)) if tid else []
     return rows[0] if rows else {}
 
 
 def _key(cfg: dict) -> str:
     enc = cfg.get("unipile_key_enc")
-    return _fernet().decrypt(enc.encode()).decode() if enc else os.environ["UNIPILE_API_KEY"]
+    if enc:
+        return _fernet().decrypt(enc.encode()).decode()
+    if cfg and not cfg.get("shared_ok"):  # open sign-up: only admins' companies may send from the shared accounts
+        raise RuntimeError("No Unipile key yet. Paste this company's Unipile API key to connect its LinkedIn and email.")
+    return os.environ["UNIPILE_API_KEY"]
 
 
 def call(method: str, path: str, key: str | None = None, **kw):

@@ -147,6 +147,20 @@
   .t.in{align-self:flex-start;background:var(--sunken);border-radius:14px 14px 14px 5px}
   .t.event{align-self:center;max-width:100%;font-size:12px;color:var(--muted);background:none;box-shadow:inset 0 0 0 1px var(--line-2)}
 
+  /* account */
+  .foot{border-top:1px solid var(--line);padding:12px;display:flex;align-items:center;gap:9px;min-width:0}
+  .me-av{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--ink);color:#fff;font-size:12px;font-weight:600;flex:none}
+  .me-mail{flex:1;min-width:0;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+  #auth{position:fixed;inset:0;z-index:50;display:none;place-items:center;padding:24px;background:var(--rail)}
+  body.out #auth{display:grid} body.out>:not(#auth){visibility:hidden}
+  .auth-card{width:min(400px,100%);display:grid;gap:18px}
+  .auth-card .brand{height:auto;padding:0;justify-content:center}
+  .auth-card h1{font-size:30px;line-height:1.1;font-weight:600;letter-spacing:-.03em;text-align:center}
+  .auth-card form{display:grid;gap:12px;padding:22px;border-radius:18px;background:var(--bg);box-shadow:var(--soft)}
+  .auth-card .input{width:100%;height:40px} .auth-card .btn{height:40px}
+  .auth-err{font-size:12.5px;color:var(--bad)} .auth-err:empty{display:none}
+  .auth-switch{text-align:center;font-size:13px;color:var(--muted)} .auth-switch button{font-weight:600;color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+
   @media (max-width:1100px){
     body{display:block;overflow:auto;height:auto}
     .side{border-right:0;border-bottom:1px solid var(--line)} .cos{display:flex;overflow-x:auto} .co{width:auto;flex:none}
@@ -161,6 +175,8 @@
   <button class="btn block new" id="newTenant" style="width:auto"></button>
   <div class="label">Companies</div>
   <nav class="cos" id="cos" aria-label="Companies"></nav>
+  <div class="foot"><span class="me-av" id="meAv"></span><span class="me-mail" id="meMail"></span>
+    <button class="btn ghost icon sm" id="signOut" title="Sign out" aria-label="Sign out"></button></div>
 </aside>
 
 <main class="main">
@@ -210,6 +226,19 @@
   </div>
 </aside>
 
+<div id="auth"><div class="auth-card">
+  <div class="brand"><span class="mark" id="authMark"></span>GTM Agent</div>
+  <h1 id="authTitle"></h1>
+  <form id="authForm">
+    <label class="field"><span>Email</span><input class="input" id="aEmail" type="email" autocomplete="email" required></label>
+    <label class="field"><span>Password</span><input class="input" id="aPass" type="password" required minlength="8"></label>
+    <label class="field" id="aCodeF"><span>Admin code <span class="muted" style="font-weight:400">(optional)</span></span><input class="input" id="aCode" autocomplete="off" placeholder="Leave empty unless you were given one"></label>
+    <div class="auth-err" id="aErr"></div>
+    <button class="btn primary" id="aBtn"></button>
+  </form>
+  <p class="auth-switch"><span id="aSwT"></span> <button type="button" id="aSw"></button></p>
+</div></div>
+
 <dialog id="pd"><div class="dlg-h"><h3 id="pdName"></h3><span id="pdBtns" style="margin-left:auto" class="row"></span><button class="btn ghost icon sm" id="pdClose" aria-label="Close">✕</button></div><div class="dlg-b" id="pdBody"></div></dialog>
 <dialog id="nd"><form method="dialog" id="ndForm">
   <div class="dlg-h"><h3>New company</h3></div>
@@ -222,7 +251,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const api = async (path, opts={}) => { const r = await fetch(path, opts); if(!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.statusText); return r.json(); };
+const api = async (path, opts={}) => { const r = await fetch(path, opts); if(r.status===401 && !path.startsWith("/api/auth/")){ signedOut(); throw new Error("Signed out"); } if(!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.statusText); return r.json(); };
 const json = (p, body, method="POST") => api(p, {method, headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const svg = d => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
@@ -438,7 +467,35 @@ $("pdClose").onclick = () => { $("pd").close(); };
 $("pd").onclose = () => history.replaceState(null, "", location.pathname);
 setInterval(async () => { if(tab==="outreach" && tid && !document.hidden){ loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); } }, 30000);
 if(location.hash.startsWith("#p=")){ document.querySelector('[data-tab=outreach]').click(); openProspect(location.hash.slice(3)); }
-grow(); loadTenants();
+// ---------------------------------------------------------------- account
+const logoutIc = svg('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>');
+$("authMark").innerHTML = I.spark; $("signOut").innerHTML = logoutIc;
+let mode = "login";
+function setMode(m){
+  mode = m; const up = m==="signup";
+  $("authTitle").innerHTML = up ? 'Create your <span class="serif">account</span>' : 'Welcome <span class="serif">back</span>';
+  $("aBtn").textContent = up ? "Create account" : "Sign in";
+  $("aSwT").textContent = up ? "Already have an account?" : "New here?";
+  $("aSw").textContent = up ? "Sign in" : "Create an account";
+  $("aCodeF").style.display = up ? "" : "none"; $("aPass").autocomplete = up ? "new-password" : "current-password";
+  $("aErr").textContent = "";
+}
+$("aSw").onclick = () => setMode(mode==="login" ? "signup" : "login");
+function signedOut(){ document.body.classList.add("out"); setMode(mode); $("aEmail").focus(); }
+$("authForm").onsubmit = async e => {
+  e.preventDefault(); $("aBtn").disabled = true; $("aErr").textContent = "";
+  try { await json(`/api/auth/${mode}`, {email:$("aEmail").value, password:$("aPass").value, access_code:$("aCode").value}); $("authForm").reset(); start(); }
+  catch(err){ $("aErr").textContent = err.message; }
+  finally { $("aBtn").disabled = false; }
+};
+$("signOut").onclick = async () => { await json("/api/auth/logout", {}); tid = null; tenants = []; signedOut(); };
+async function start(){
+  let me; try { me = await api("/api/me"); } catch { return; }
+  document.body.classList.remove("out");
+  $("meMail").textContent = me.email; $("meAv").textContent = me.email[0].toUpperCase();
+  tid = localStorage.tid; loadTenants();
+}
+grow(); start();
 </script>
 </body>
 </html>

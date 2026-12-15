@@ -168,3 +168,19 @@ create table if not exists gtm.asset_files (
   asset_id uuid primary key references gtm.assets on delete cascade,
   content bytea not null
 );
+
+-- Accounts: each user owns their companies. Passwords are scrypt hashes; sessions are random cookie tokens.
+create table if not exists gtm.users (
+  id uuid primary key default gen_random_uuid(),
+  email text not null unique,
+  pw_hash text not null,
+  created_at timestamptz not null default now()
+);
+create table if not exists gtm.sessions (
+  token text primary key,
+  user_id uuid not null references gtm.users on delete cascade,
+  created_at timestamptz not null default now()
+);
+alter table gtm.tenants add column if not exists owner_id uuid references gtm.users on delete cascade;
+-- Admins signed up with the access code (APP_PASSWORD): only their companies may use the shared Unipile key.
+alter table gtm.users add column if not exists is_admin boolean not null default false;

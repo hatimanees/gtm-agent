@@ -364,7 +364,7 @@ def _execute(p, d):
 
 def _notify(p, level, reason):
     to = os.environ.get("NOTIFY_EMAIL")
-    if to and level in ("action", "done"):
+    if to and level in ("action", "done") and db.q("select 1 from gtm.tenants t where id=%s and exists (select 1 from gtm.users u where u.id = t.owner_id and u.is_admin)", (p["tenant_id"],)):
         tok = db.current_tenant.set(None)  # operator alert: send from the shared mailbox, never a customer's own
         try:
             url = os.environ.get("PUBLIC_URL", "")
@@ -547,7 +547,7 @@ def on_webhook(payload: dict, tenant: str | None = None):
     lower = [s.lower() for s in strs]
     ps = db.q("select * from gtm.prospects where status <> 'do_not_contact' and "
               "(lower(email) = any(%s) or li_id = any(%s) or li_chat_id = any(%s)) and tenant_id in "
-              "(select id from gtm.tenants where id = %s::uuid or (%s::uuid is null and unipile_key_enc is null))",
+              "(select id from gtm.tenants where id = %s::uuid or (%s::uuid is null and unipile_key_enc is null and exists (select 1 from gtm.users u where u.id = t.owner_id and u.is_admin)))",
               (lower, list(strs), list(strs), tenant, tenant))
     for p in ps:
         if "email.new.bounce" in raw and p["email"] and p["email"].lower() in raw.lower():
