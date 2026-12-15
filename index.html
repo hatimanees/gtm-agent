@@ -173,14 +173,14 @@
 <aside class="side">
   <div class="brand"><span class="mark" id="markIc"></span>GTM Agent</div>
   <button class="btn block new" id="newTenant" style="width:auto"></button>
-  <div class="label">Companies</div>
-  <nav class="cos" id="cos" aria-label="Companies"></nav>
+  <div class="label">Strategies</div>
+  <nav class="cos" id="cos" aria-label="Strategies"></nav>
   <div class="foot"><span class="me-av" id="meAv"></span><span class="me-mail" id="meMail"></span>
     <button class="btn ghost icon sm" id="signOut" title="Sign out" aria-label="Sign out"></button></div>
 </aside>
 
 <main class="main">
-  <div class="top"><b id="coName">No company</b><a id="coSite" target="_blank" rel="noopener"></a></div>
+  <div class="top"><b id="coName">No strategy</b><a id="coSite" target="_blank" rel="noopener"></a></div>
   <div id="log" aria-live="polite"></div>
   <div class="compose-wrap"><form class="compose-in" id="sendForm">
     <div class="compose">
@@ -241,7 +241,7 @@
 
 <dialog id="pd"><div class="dlg-h"><h3 id="pdName"></h3><span id="pdBtns" style="margin-left:auto" class="row"></span><button class="btn ghost icon sm" id="pdClose" aria-label="Close">✕</button></div><div class="dlg-b" id="pdBody"></div></dialog>
 <dialog id="nd"><form method="dialog" id="ndForm">
-  <div class="dlg-h"><h3>New company</h3></div>
+  <div class="dlg-h"><h3>New strategy</h3></div>
   <div class="dlg-b">
     <label class="field"><span>Company name</span><input class="input" id="ndName" required autocomplete="off"></label>
     <label class="field"><span>Website <span class="muted">(optional)</span></span><input class="input" id="ndSite" type="url" placeholder="https://"></label>
@@ -265,7 +265,7 @@ const I = {
   target: svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>'),
   list: svg('<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'),
 };
-$("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New company"; $("sendBtn").innerHTML = I.send; $("wideBtn").innerHTML = I.expand;
+$("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New strategy"; $("sendBtn").innerHTML = I.send; $("wideBtn").innerHTML = I.expand;
 const TABS = {assets:[I.file,"Assets"], outreach:[I.users,"Outreach"], data:[I.db,"Data"]};
 document.querySelectorAll("[role=tab]").forEach(b => b.innerHTML = TABS[b.dataset.tab][0] + TABS[b.dataset.tab][1] + (b.dataset.tab==="outreach" ? '<span id="flagBadge"></span>' : ""));
 let tid = localStorage.tid, tab = "assets", tenants = [];
@@ -279,7 +279,7 @@ function renderTenants(){
   $("cos").innerHTML = tenants.map(t=>`<button class="co${t.id===tid?" on":""}" data-id="${t.id}"><i>${esc((t.name||"?")[0].toUpperCase())}</i><span>${esc(t.name)}</span></button>`).join("") || `<p class="none">None yet</p>`;
   $("cos").querySelectorAll(".co").forEach(b => b.onclick = () => { tid = localStorage.tid = b.dataset.id; renderTenants(); refresh(); });
   const t = tenants.find(t=>t.id===tid);
-  $("coName").textContent = t?.name || "No company";
+  $("coName").textContent = t?.name || "No strategy";
   $("coSite").textContent = t?.website ? t.website.replace(/^https?:\/\//,"") : ""; $("coSite").href = t?.website || "#";
 }
 $("newTenant").onclick = () => { $("ndForm").reset(); $("nd").showModal(); };
@@ -322,7 +322,7 @@ function hello(){
   $("log").innerHTML = tid ? `<div class="hello"><h1>What should your <span class="serif">agent</span> work on?</h1>
     <p>Chat is how you run it. Everything it builds shows up in the panel on the right.</p>
     <div class="starts">${STARTS.map(([ic,b,s,q],i)=>`<button class="start" data-i="${i}"><i>${ic}</i><span><b>${b}</b><span>${s}</span></span></button>`).join("")}</div></div>`
-    : `<div class="hello"><h1>Add a <span class="serif">company</span> to begin.</h1><p>The agent researches it, builds the plan, and runs outreach from there.</p><button class="btn primary" onclick="$('newTenant').click()">${I.plus}New company</button></div>`;
+    : `<div class="hello"><h1>Add a <span class="serif">strategy</span> to begin.</h1><p>Tell it your company. The agent researches it, builds the plan, and runs outreach from there.</p><button class="btn primary" onclick="$('newTenant').click()">${I.plus}New strategy</button></div>`;
   $("log").querySelectorAll(".start").forEach(b => b.onclick = () => { $("input").value = STARTS[b.dataset.i][3]; $("input").focus(); grow(); });
 }
 async function loadChat(){
@@ -349,7 +349,7 @@ function renderUnipile(s, msg=""){
     <div class="row"><h3>Sending accounts</h3><span class="pill">${s.own_key ? `Own Unipile key · ${esc(s.key_hint)}` : "Shared Unipile key"}</span></div>
     ${s.error ? `<div class="pill f-action" style="margin-top:8px">Unipile: ${esc(s.error)}</div>` : ""}
     <div class="row" style="margin-top:12px">
-      <input class="input" type="password" id="uKey" autocomplete="off" style="flex:1;min-width:220px" aria-label="Unipile API key" placeholder="${s.own_key ? "Paste a new key to replace it" : "Paste this company's Unipile API key to send from their accounts"}">
+      <input class="input" type="password" id="uKey" autocomplete="off" style="flex:1;min-width:220px" aria-label="Unipile API key" placeholder="${s.own_key ? "Paste a new key to replace it" : "Paste this strategy's Unipile API key to send from their accounts"}">
       <button class="btn" id="uKeySave">Save key</button>${s.own_key ? '<button class="btn ghost" id="uKeyClear">Use shared key</button>' : ""}
     </div>
     <div class="row" style="margin-top:10px">
@@ -357,7 +357,7 @@ function renderUnipile(s, msg=""){
       <label class="field" style="flex:1;min-width:160px"><span>Email</span><select class="input" id="uEm">${opts("email", s.email_account)}</select></label>
       <button class="btn" id="uAcct" style="align-self:flex-end">Save accounts</button>
     </div>
-    ${s.webhook_url ? `<div class="field" style="margin-top:12px"><span>Webhook URL <span class="muted" style="font-weight:400">· add in ${s.own_key ? "this company's" : "the shared"} Unipile dashboard; events: message.new, relation.new, email.new, email.new.bounce</span></span>
+    ${s.webhook_url ? `<div class="field" style="margin-top:12px"><span>Webhook URL <span class="muted" style="font-weight:400">· add in ${s.own_key ? "this strategy's" : "the shared"} Unipile dashboard; events: message.new, relation.new, email.new, email.new.bounce</span></span>
       <div class="row"><input class="input" readonly id="uHook" value="${esc(s.webhook_url)}" style="flex:1;min-width:220px;font:12px var(--mono)" aria-label="Webhook URL" onclick="this.select()"><button class="btn" id="uHookCopy">Copy</button></div></div>` : ""}
     <div id="uMsg" class="msgline">${esc(msg)}</div>`;
   const put = async (body, btn) => {
@@ -366,7 +366,7 @@ function renderUnipile(s, msg=""){
     catch(err){ $("uMsg").textContent = "Error: " + err.message; btn.disabled = false; }
   };
   $("uKeySave").onclick = e => { const k = $("uKey").value.trim(); if(k) put({api_key:k}, e.target); };
-  if(s.own_key) $("uKeyClear").onclick = e => confirm("Stop using this company's key and send from the shared accounts?") && put({api_key:""}, e.target);
+  if(s.own_key) $("uKeyClear").onclick = e => confirm("Stop using this strategy's key and send from the shared accounts?") && put({api_key:""}, e.target);
   if(s.webhook_url) $("uHookCopy").onclick = () => navigator.clipboard.writeText(s.webhook_url).then(() => $("uMsg").textContent = "Webhook URL copied.");
   $("uAcct").onclick = e => put({linkedin_account:$("uLi").value, email_account:$("uEm").value}, e.target);
 }

@@ -44,7 +44,7 @@ def _key(cfg: dict) -> str:
     if enc:
         return _fernet().decrypt(enc.encode()).decode()
     if cfg and not cfg.get("shared_ok"):  # open sign-up: only admins' companies may send from the shared accounts
-        raise RuntimeError("No Unipile key yet. Paste this company's Unipile API key to connect its LinkedIn and email.")
+        raise RuntimeError("No Unipile key yet. Paste your Unipile API key on the Outreach tab to connect LinkedIn and email.")
     return os.environ["UNIPILE_API_KEY"]
 
 
