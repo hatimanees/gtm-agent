@@ -4,145 +4,312 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GTM Agent</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Fraunces:ital,opsz,wght@1,9..144,400&family=Martian+Mono:wght@500&display=swap">
 <style>
-  :root{--bg:#0d1117;--panel:#151b23;--panel2:#1b232e;--line:#2a3441;--text:#e6edf3;--muted:#8b98a8;--accent:#6ea8fe;--good:#3fb950;--warn:#d29922;--bad:#f85149}
-  @media (prefers-color-scheme:light){:root{--bg:#f6f8fa;--panel:#fff;--panel2:#f0f3f6;--line:#d8dee4;--text:#1f2328;--muted:#59636e;--accent:#0969da;--good:#1a7f37;--warn:#9a6700;--bad:#cf222e}}
-  *{box-sizing:border-box}
-  body{margin:0;font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);height:100vh;display:flex;flex-direction:column}
-  header{display:flex;gap:10px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
-  header h1{font-size:16px;margin:0 12px 0 0}
-  select,input,button,textarea{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
-  button{cursor:pointer} button:hover{border-color:var(--accent)} button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-  button:disabled{opacity:.5;cursor:wait}
-  :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-  nav{display:flex;gap:4px;margin-left:auto}
-  nav button[aria-selected=true]{border-color:var(--accent);color:var(--accent)}
-  main{flex:1;overflow:hidden;display:flex}
-  section{flex:1;display:none;overflow:auto;padding:16px;max-width:1000px;margin:0 auto;width:100%}
-  section.on{display:flex;flex-direction:column}
-  #log{flex:1;overflow:auto;display:flex;flex-direction:column;gap:10px;padding-bottom:10px}
-  .msg{padding:10px 12px;border-radius:10px;white-space:pre-wrap;max-width:85%;border:1px solid var(--line)}
-  .user{align-self:flex-end;background:color-mix(in srgb,var(--accent) 18%,var(--panel))}
-  .assistant{align-self:flex-start;background:var(--panel)}
-  details{font-size:12px;color:var(--muted);margin-top:6px} details pre{white-space:pre-wrap;word-break:break-word;margin:4px 0}
-  form.send{display:flex;gap:8px} form.send textarea{flex:1;resize:vertical;min-height:44px}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px}
+  /* Design system ported from the Flightpath agent console (CodeGallery09/Agent, app/agent/console.css):
+     white paper, near-black ink, hairlines, status colour only in quiet tinted pills. */
+  :root{--bg:#fff;--rail:#f7f7f5;--sunken:#f3f3f0;--hover:#efefeb;--line:#e7e7e2;--line-2:#f0f0ec;--ink:#0b0b0c;--ink-2:#36363a;--muted:#6f6f75;--faint:#a1a1a6;
+    --good:#17683f;--good-bg:#e8f4ec;--warn:#8a5200;--warn-bg:#fcf1dd;--bad:#a8261b;--bad-bg:#fbe9e7;--info:#2f3d59;--info-bg:#edf0f6;
+    --sans:"Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;--serif:"Fraunces",ui-serif,Georgia,serif;--mono:"Martian Mono",ui-monospace,Menlo,monospace;
+    --ease:cubic-bezier(.22,1,.36,1);--soft:0 1px 2px rgb(10 10 12/.05),0 0 0 1px rgb(10 10 12/.06);--pop:0 18px 50px -18px rgb(10 10 12/.28),0 0 0 1px rgb(10 10 12/.06)}
+  *,*::before,*::after{box-sizing:border-box} h1,h2,h3,p,ul{margin:0} ul{padding:0;list-style:none}
+  body{margin:0;height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr) minmax(0,.92fr);background:var(--bg);color:var(--ink);
+    font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-feature-settings:"cv11","ss01";overflow:hidden}
+  body.wide{grid-template-columns:252px 0 minmax(0,1fr)} body.wide .main{visibility:hidden}
+  ::selection{background:var(--ink);color:#fff}
+  button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer} button:disabled{cursor:default}
+  :focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+  a{color:var(--ink)}
+  svg{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .serif{font-family:var(--serif);font-style:italic;font-weight:400;letter-spacing:-.02em}
+  .label{font-family:var(--mono);font-size:10px;font-weight:500;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+  .muted{color:var(--muted)} .num{font-variant-numeric:tabular-nums}
+
+  /* buttons, pills, fields */
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:34px;padding:0 14px;border-radius:10px;font-size:13px;font-weight:500;white-space:nowrap;
+    box-shadow:inset 0 0 0 1px var(--line);background:var(--bg);transition:background .15s,box-shadow .15s,transform .15s var(--ease),opacity .15s}
+  .btn:hover:not(:disabled){background:var(--rail);box-shadow:inset 0 0 0 1px #d9d9d3} .btn:active:not(:disabled){transform:scale(.98)} .btn:disabled{opacity:.45}
+  .btn.primary{background:var(--ink);color:#fff;box-shadow:none} .btn.primary:hover:not(:disabled){background:#2a2a2d}
+  .btn.ghost{box-shadow:none;color:var(--ink-2)} .btn.ghost:hover:not(:disabled){background:var(--hover);box-shadow:none}
+  .btn.sm{height:28px;padding:0 10px;font-size:12px;border-radius:8px} .btn.icon{width:32px;padding:0} .btn.block{width:100%}
+  .pill{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 8px;border-radius:999px;font-size:11px;font-weight:500;white-space:nowrap;background:var(--sunken);color:var(--ink-2)}
+  .pill::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor;opacity:.8}
+  .s-new,.s-active,.f-info,.p2{background:var(--warn-bg);color:var(--warn)} .s-new,.s-active{background:var(--info-bg);color:var(--info)}
+  .s-engaged,.s-meeting,.f-done,.uploaded{background:var(--good-bg);color:var(--good)}
+  .s-do_not_contact,.s-error,.f-action,.p1{background:var(--bad-bg);color:var(--bad)}
+  .badge{display:inline-grid;place-items:center;min-width:17px;height:17px;padding:0 5px;border-radius:999px;background:var(--bad-bg);color:var(--bad);font-size:10.5px;font-weight:600}
+  input,select,textarea{font:inherit;color:var(--ink)}
+  .input{height:36px;padding:0 12px;font-size:13.5px;border-radius:10px;border:0;background:var(--sunken);outline:none;box-shadow:inset 0 0 0 1px transparent;transition:box-shadow .15s,background .15s;min-width:0}
+  .input:hover{background:var(--hover)} .input:focus{background:var(--bg);box-shadow:inset 0 0 0 1.5px var(--ink)} .input::placeholder{color:var(--faint)}
+  input[type=file]{font-size:12.5px;color:var(--muted);min-width:0;max-width:100%}
+  input[type=file]::file-selector-button{font:inherit;font-weight:500;color:var(--ink);height:28px;padding:0 10px;margin-right:10px;border:0;border-radius:8px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line);cursor:pointer}
+  input[type=file]::file-selector-button:hover{background:var(--rail)}
+  .field{display:grid;gap:6px} .field>span{font-size:12px;font-weight:500;color:var(--ink-2)}
   .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-  .pill{font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--line)}
-  .p1{color:var(--bad);border-color:var(--bad)} .p2{color:var(--warn);border-color:var(--warn)} .p3{color:var(--muted)}
-  .uploaded{color:var(--good);border-color:var(--good)}
-  .muted{color:var(--muted)} h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
-  .score{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
-  pre.json{white-space:pre-wrap;word-break:break-word;font-size:12px;margin:0}
-  .empty{color:var(--muted);text-align:center;margin-top:40px}
-  #outreach{max-width:1300px}
-  table{width:100%;border-collapse:collapse;font-size:13px} th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-  th{color:var(--muted);font-weight:500;font-size:12px} tbody tr{cursor:pointer} tbody tr:hover{background:var(--panel2)}
-  .s-new,.s-active{color:var(--accent);border-color:var(--accent)} .s-engaged,.s-meeting{color:var(--good);border-color:var(--good)}
-  .s-not_interested,.s-completed{color:var(--muted)} .s-do_not_contact,.s-error{color:var(--bad);border-color:var(--bad)}
-  .f-action{color:var(--bad);border-color:var(--bad)} .f-done{color:var(--good);border-color:var(--good)} .f-info{color:var(--warn);border-color:var(--warn)}
-  .badge{background:var(--bad);color:#fff;border-radius:999px;padding:0 6px;font-size:11px;margin-left:4px}
-  .stats{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px} .stats .card{margin:0;padding:8px 12px;min-width:90px;max-width:220px} .stats .card small{display:block;font-size:11px;color:var(--muted,#888);margin-top:4px;line-height:1.3}
-  .stats b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
-  dialog{width:min(820px,95vw);max-height:90vh;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:16px}
-  dialog::backdrop{background:#0008}
-  .tl{display:flex;flex-direction:column;gap:8px;margin-top:10px}
-  .t{border:1px solid var(--line);border-radius:8px;padding:8px 10px;white-space:pre-wrap;max-width:88%}
-  .t.out{align-self:flex-end;background:color-mix(in srgb,var(--accent) 14%,var(--panel))} .t.in{align-self:flex-start;background:var(--panel);border-color:var(--good)}
-  .t.event{align-self:center;max-width:100%;font-size:12px;color:var(--muted);background:var(--panel2)}
-  .t small{display:block;color:var(--muted);font-size:11px;margin-bottom:2px}
+
+  /* sidebar */
+  .side{display:flex;flex-direction:column;min-height:0;background:var(--rail);border-right:1px solid var(--line)}
+  .brand{display:flex;align-items:center;gap:10px;height:56px;padding:0 16px;font-weight:600;font-size:15px;letter-spacing:-.01em}
+  .mark{display:grid;place-items:center;width:26px;height:26px;border-radius:8px;background:var(--ink);color:#fff;flex:none} .mark svg{width:14px;height:14px}
+  .side .new{margin:4px 12px 14px} .side .label{padding:0 16px 6px}
+  .cos{flex:1;min-height:0;overflow-y:auto;padding:0 8px 12px;display:grid;align-content:start;gap:2px}
+  .co{display:flex;align-items:center;gap:10px;width:100%;height:40px;padding:0 8px;border-radius:10px;text-align:left;color:var(--ink-2);transition:background .15s,color .15s}
+  .co:hover{background:var(--hover);color:var(--ink)} .co.on{background:var(--bg);box-shadow:var(--soft);color:var(--ink);font-weight:500}
+  .co i{display:grid;place-items:center;width:24px;height:24px;border-radius:7px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line);font:600 11px var(--sans);flex:none}
+  .co.on i{background:var(--ink);color:#fff;box-shadow:none}
+  .co span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13.5px}
+  .side .none{padding:4px 16px;font-size:12.5px;color:var(--faint)}
+
+  /* chat column */
+  .main{display:flex;flex-direction:column;min-width:0;min-height:0}
+  .top{display:flex;align-items:center;gap:8px;height:56px;padding:0 20px;border-bottom:1px solid var(--line-2);flex:none;min-width:0}
+  .top b{font-weight:600;font-size:14.5px;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .top a{font-size:13px;color:var(--muted);text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .top a:hover{color:var(--ink)}
+  #log{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+  .thread{max-width:760px;margin:0 auto;padding:28px 28px 24px;display:grid;gap:26px}
+  .msg-user{justify-self:end;max-width:min(82%,560px);background:var(--ink);color:#fff;padding:10px 15px;border-radius:18px 18px 6px 18px;font-size:14.5px;white-space:pre-wrap;overflow-wrap:anywhere}
+  .msg-ai{display:grid;grid-template-columns:28px minmax(0,1fr);gap:12px;align-items:start}
+  .av{display:grid;place-items:center;width:28px;height:28px;border-radius:9px;background:var(--ink);color:#fff;margin-top:1px} .av svg{width:14px;height:14px}
+  .ai-body{min-width:0;display:grid;gap:12px}
+  .prose{font-size:14.5px;line-height:1.62;white-space:pre-wrap;overflow-wrap:anywhere}
+  .prose.err{padding:10px 12px;border-radius:12px;background:var(--bad-bg);color:var(--bad);font-size:13.5px}
+  details.trace{justify-self:start;max-width:100%;border-radius:12px;box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
+  .trace summary{display:flex;align-items:center;gap:8px;height:34px;padding:0 12px 0 10px;font-size:12.5px;color:var(--muted);cursor:pointer;list-style:none;transition:color .15s,background .15s}
+  .trace summary::-webkit-details-marker{display:none} .trace summary:hover{color:var(--ink);background:var(--rail)}
+  .trace summary svg{width:14px;height:14px;transition:transform .2s var(--ease)} .trace[open] summary svg{transform:rotate(90deg)}
+  .trace pre{margin:0;padding:6px 12px;border-top:1px solid var(--line-2);font:11.5px/1.5 var(--mono);color:var(--ink-2);white-space:pre-wrap;word-break:break-word}
+  .pending{display:grid;grid-template-columns:28px minmax(0,1fr);gap:12px;align-items:center}
+  .pending .av{animation:breathe 1.6s ease-in-out infinite}
+  .shimmer{background:linear-gradient(90deg,var(--faint) 0%,var(--ink) 40%,var(--faint) 80%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 1.8s linear infinite}
+  .pending small{margin-left:8px;font-size:12px;color:var(--faint)}
+  @keyframes shine{from{background-position:120% 0}to{background-position:-120% 0}} @keyframes breathe{50%{transform:scale(.9)}}
+  .hello{min-height:100%;display:grid;align-content:center;justify-items:center;gap:24px;padding:40px 28px;text-align:center}
+  .hello h1{font-size:clamp(28px,3.2vw,40px);line-height:1.08;font-weight:600;letter-spacing:-.035em;max-width:620px}
+  .hello p{color:var(--muted);max-width:460px;font-size:15px}
+  .starts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;width:100%;max-width:620px}
+  .start{display:grid;grid-template-columns:30px minmax(0,1fr);gap:12px;align-items:start;padding:14px;border-radius:14px;text-align:left;box-shadow:inset 0 0 0 1px var(--line);transition:box-shadow .2s,background .2s,transform .2s var(--ease)}
+  .start:hover{background:var(--rail);box-shadow:inset 0 0 0 1px #d3d3cc;transform:translateY(-1px)}
+  .start>i{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;background:var(--sunken)}
+  .start b{display:block;font-size:13.5px;font-weight:600} .start span span{display:block;font-size:12.5px;color:var(--muted);margin-top:2px;line-height:1.4}
+  .compose-wrap{flex:none;padding:0 28px 18px} .compose-in{max-width:760px;margin:0 auto;display:grid;gap:8px}
+  .compose{border-radius:18px;background:var(--bg);box-shadow:0 1px 2px rgb(10 10 12/.04),0 8px 24px -12px rgb(10 10 12/.12),inset 0 0 0 1px var(--line);transition:box-shadow .2s}
+  .compose:focus-within{box-shadow:0 1px 2px rgb(10 10 12/.04),0 10px 30px -12px rgb(10 10 12/.18),inset 0 0 0 1.5px var(--ink)}
+  .compose textarea{display:block;width:100%;min-height:52px;max-height:220px;padding:15px 16px 4px;border:0;outline:none;resize:none;background:transparent;font-size:14.5px;line-height:1.5}
+  .compose textarea::placeholder{color:var(--faint)}
+  .compose-bar{display:flex;align-items:center;gap:6px;padding:6px 8px 8px}
+  .hint{margin-left:auto;margin-right:6px;font-size:11.5px;color:var(--faint)}
+  kbd{font-family:var(--mono);font-size:9.5px;padding:1px 5px;border-radius:4px;background:var(--sunken);color:var(--muted)}
+  .send{display:grid;place-items:center;width:34px;height:34px;border-radius:11px;background:var(--ink);color:#fff;transition:opacity .15s,background .15s}
+  .send:hover:not(:disabled){background:#2a2a2d} .send:disabled{opacity:.18} .send svg{width:17px;height:17px}
+
+  /* workspace panel */
+  .panel{display:flex;flex-direction:column;min-width:0;min-height:0;border-left:1px solid var(--line);background:var(--rail)}
+  .tabs{display:flex;align-items:center;gap:2px;height:56px;padding:0 10px;border-bottom:1px solid var(--line);flex:none}
+  .tab{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 11px;border-radius:9px;font-size:13px;font-weight:500;color:var(--muted);transition:color .15s,background .15s}
+  .tab svg{width:14px;height:14px} .tab:hover{color:var(--ink)} .tab[aria-selected=true]{color:var(--ink);background:var(--bg);box-shadow:var(--soft)}
+  .tabs .btn{margin-left:auto}
+  .pbody{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+  section{display:none;padding:20px 20px 32px;gap:18px;grid-template-columns:minmax(0,1fr)} section.on{display:grid}
+  .sec-h{display:flex;align-items:baseline;gap:10px;padding:4px 2px 0} .sec-h h2{font-size:15px;font-weight:600;letter-spacing:-.01em}
+  .card{background:var(--bg);border-radius:14px;box-shadow:var(--soft);padding:14px 16px;min-width:0}
+  .card h3{font-size:13.5px;font-weight:600;letter-spacing:-.005em}
+  .card+.card{margin-top:0} .stack{display:grid;gap:10px}
+  .card p{font-size:13.5px;line-height:1.55;margin-top:8px}
+  .card details{margin-top:8px;font-size:12.5px;color:var(--muted)} .card details summary{cursor:pointer}
+  pre.json{margin:8px 0 0;padding:10px 12px;border-radius:10px;background:var(--rail);font:11.5px/1.55 var(--mono);color:var(--ink-2);white-space:pre-wrap;word-break:break-word;max-height:420px;overflow:auto}
+  .score{display:grid;place-items:center;min-width:38px;height:38px;padding:0 6px;border-radius:10px;background:var(--sunken);font-size:16px;font-weight:600;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .metrics{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+  .metric{display:grid;gap:4px;align-content:start}
+  .metric b{font-size:26px;line-height:1.1;font-weight:600;letter-spacing:-.03em;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+  .metric>span{font-size:12.5px;font-weight:500;color:var(--ink-2)} .metric small{font-size:11.5px;color:var(--muted);line-height:1.4}
+  .metric.err b{font-size:14px;color:var(--bad)}
+  .msgline{font-size:12.5px;color:var(--muted);margin-top:8px} .msgline:empty{display:none}
+  .empty{display:grid;justify-items:center;gap:6px;padding:28px 20px;text-align:center;font-size:13px;color:var(--muted)}
+  .tbl{overflow-x:auto;padding:0}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{position:sticky;top:0;background:var(--bg);text-align:left;padding:10px 12px;font:500 10px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:11px 12px;border-bottom:1px solid var(--line-2);vertical-align:top} tbody tr:last-child td{border-bottom:0}
+  tbody tr[data-id]{cursor:pointer;transition:background .12s} tbody tr[data-id]:hover{background:#fbfbfa}
+  td .muted{font-size:12.5px}
+
+  /* dialogs */
+  dialog{width:min(820px,95vw);max-height:90vh;padding:0;border:0;border-radius:18px;background:var(--bg);color:var(--ink);box-shadow:var(--pop)}
+  dialog::backdrop{background:rgb(10 10 12/.32);backdrop-filter:blur(2px)}
+  .dlg-h{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:10px;padding:16px 18px;background:var(--bg);border-bottom:1px solid var(--line-2)}
+  .dlg-h h3{font-size:16px;font-weight:600;letter-spacing:-.015em;margin:0}
+  .dlg-b{padding:16px 18px 20px;display:grid;gap:12px}
+  #nd{width:min(440px,95vw)} #nd .input{width:100%}
+  .tl{display:flex;flex-direction:column;gap:10px;margin-top:4px}
+  .t{max-width:86%;padding:10px 14px;border-radius:14px;font-size:13.5px;white-space:pre-wrap;overflow-wrap:anywhere}
+  .t small{display:block;font-size:11px;margin-bottom:3px;opacity:.65}
+  .t.out{align-self:flex-end;background:var(--ink);color:#fff;border-radius:14px 14px 5px 14px}
+  .t.in{align-self:flex-start;background:var(--sunken);border-radius:14px 14px 14px 5px}
+  .t.event{align-self:center;max-width:100%;font-size:12px;color:var(--muted);background:none;box-shadow:inset 0 0 0 1px var(--line-2)}
+
+  @media (max-width:1100px){
+    body{display:block;overflow:auto;height:auto}
+    .side{border-right:0;border-bottom:1px solid var(--line)} .cos{display:flex;overflow-x:auto} .co{width:auto;flex:none}
+    .main{height:80vh} body.wide .main{visibility:visible} .tabs .btn{display:none}
+    .starts{grid-template-columns:1fr}
+  }
 </style>
 </head>
 <body>
-<header>
-  <h1>GTM Agent</h1>
-  <label for="tenant" class="muted">Company</label>
-  <select id="tenant"></select>
-  <button id="newTenant">+ New company</button>
-  <nav role="tablist">
-    <button role="tab" data-tab="chat" aria-selected="true">Chat</button>
-    <button role="tab" data-tab="assets" aria-selected="false">Assets</button>
-    <button role="tab" data-tab="outreach" aria-selected="false">Outreach<span id="flagBadge"></span></button>
-    <button role="tab" data-tab="data" aria-selected="false">Data</button>
-  </nav>
-</header>
-<main>
-  <section id="chat" class="on">
-    <div id="log" aria-live="polite"></div>
-    <form class="send" id="sendForm">
-      <textarea id="input" placeholder="e.g. Research our company and build the ICP and GTM strategy" aria-label="Message"></textarea>
-      <button class="primary" id="sendBtn">Send</button>
-    </form>
-  </section>
-  <section id="assets">
-    <h2>Assets the agent needs</h2><div id="requests"></div>
-    <h2>Upload any other asset</h2>
-    <div class="card row"><input type="file" id="freeFile" aria-label="Upload asset"><button id="freeUpload">Upload &amp; evaluate</button></div>
-    <h2>Uploaded &amp; evaluated</h2><div id="assetList"></div>
-  </section>
-  <section id="outreach">
-    <div class="card" id="unipileCard"></div>
-    <div class="card">
-      <div class="row"><b>Add prospects</b><span class="muted">CSV or Excel. Any columns; it looks for name, email, LinkedIn URL, company, title (an "objective" column overrides per row).</span></div>
-      <div class="row" style="margin-top:8px">
-        <input type="file" id="sheet" accept=".csv,.xlsx,.xlsm" aria-label="Prospect sheet">
-        <input id="objective" style="flex:1;min-width:260px" aria-label="Objective" value="Book a 15-minute intro call">
-        <button class="primary" id="sheetUpload">Upload &amp; start</button>
-      </div>
-      <div id="importResult" class="muted"></div>
+<aside class="side">
+  <div class="brand"><span class="mark" id="markIc"></span>GTM Agent</div>
+  <button class="btn block new" id="newTenant" style="width:auto"></button>
+  <div class="label">Companies</div>
+  <nav class="cos" id="cos" aria-label="Companies"></nav>
+</aside>
+
+<main class="main">
+  <div class="top"><b id="coName">No company</b><a id="coSite" target="_blank" rel="noopener"></a></div>
+  <div id="log" aria-live="polite"></div>
+  <div class="compose-wrap"><form class="compose-in" id="sendForm">
+    <div class="compose">
+      <textarea id="input" rows="1" placeholder="Ask your agent to research, plan or adjust outreach…" aria-label="Message"></textarea>
+      <div class="compose-bar"><span class="hint"><kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line</span>
+        <button class="send" id="sendBtn" aria-label="Send"></button></div>
     </div>
-    <div class="stats" id="stats"></div>
-    <div class="stats" id="cards"></div>
-    <table><thead><tr><th>Prospect</th><th>Status</th><th>Flag</th><th>LinkedIn</th><th>Sent / replies</th><th>Next check-in &amp; plan</th></tr></thead>
-      <tbody id="prospects"></tbody></table>
-  </section>
-  <section id="data"><div id="dataView"></div></section>
+  </form></div>
 </main>
-<dialog id="pd"><div class="row"><h3 id="pdName" style="margin:0"></h3><span id="pdBtns" style="margin-left:auto" class="row"></span><button id="pdClose" aria-label="Close">✕</button></div><div id="pdBody"></div></dialog>
+
+<aside class="panel">
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" data-tab="assets" aria-selected="true"></button>
+    <button class="tab" role="tab" data-tab="outreach" aria-selected="false"></button>
+    <button class="tab" role="tab" data-tab="data" aria-selected="false"></button>
+    <button class="btn ghost icon sm" id="wideBtn" title="Expand panel" aria-label="Expand panel"></button>
+  </div>
+  <div class="pbody">
+    <section id="assets" class="on">
+      <div class="sec-h"><h2>Assets the agent needs</h2></div><div class="stack" id="requests"></div>
+      <div class="sec-h"><h2>Upload any other asset</h2></div>
+      <div class="card row"><input type="file" id="freeFile" aria-label="Upload asset" style="flex:1"><button class="btn primary sm" id="freeUpload">Upload &amp; evaluate</button></div>
+      <div class="sec-h"><h2>Uploaded &amp; evaluated</h2></div><div class="stack" id="assetList"></div>
+    </section>
+    <section id="outreach">
+      <div class="card" id="unipileCard"></div>
+      <div class="card">
+        <h3>Add prospects</h3>
+        <p class="muted" style="margin-top:2px;font-size:12.5px">CSV or Excel. Any columns; it looks for name, email, LinkedIn URL, company, title (an "objective" column overrides per row).</p>
+        <div class="row" style="margin-top:12px">
+          <input type="file" id="sheet" accept=".csv,.xlsx,.xlsm" aria-label="Prospect sheet">
+          <input class="input" id="objective" style="flex:1;min-width:220px" aria-label="Objective" value="Book a 15-minute intro call">
+          <button class="btn primary" id="sheetUpload">Upload &amp; start</button>
+        </div>
+        <div id="importResult" class="msgline"></div>
+      </div>
+      <div class="metrics" id="stats"></div>
+      <div class="metrics" id="cards"></div>
+      <div class="card tbl"><table><thead><tr><th>Prospect</th><th>Status</th><th>Flag</th><th>LinkedIn</th><th>Sent / replies</th><th>Next check-in &amp; plan</th></tr></thead>
+        <tbody id="prospects"></tbody></table></div>
+    </section>
+    <section id="data"><div class="stack" id="dataView"></div></section>
+  </div>
+</aside>
+
+<dialog id="pd"><div class="dlg-h"><h3 id="pdName"></h3><span id="pdBtns" style="margin-left:auto" class="row"></span><button class="btn ghost icon sm" id="pdClose" aria-label="Close">✕</button></div><div class="dlg-b" id="pdBody"></div></dialog>
+<dialog id="nd"><form method="dialog" id="ndForm">
+  <div class="dlg-h"><h3>New company</h3></div>
+  <div class="dlg-b">
+    <label class="field"><span>Company name</span><input class="input" id="ndName" required autocomplete="off"></label>
+    <label class="field"><span>Website <span class="muted">(optional)</span></span><input class="input" id="ndSite" type="url" placeholder="https://"></label>
+    <div class="row" style="justify-content:flex-end;margin-top:4px"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="ok">Create</button></div>
+  </div>
+</form></dialog>
+
 <script>
 const $ = id => document.getElementById(id);
 const api = async (path, opts={}) => { const r = await fetch(path, opts); if(!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.statusText); return r.json(); };
 const json = (p, body, method="POST") => api(p, {method, headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-let tid = localStorage.tid, tab = "chat";
+const svg = d => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
+const I = {
+  spark: svg('<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 17l.6 1.4L21 19l-1.4.6L19 21l-.6-1.4L17 19l1.4-.6z"/>'),
+  plus: svg('<path d="M12 5v14M5 12h14"/>'), send: svg('<path d="M12 19V5M5 12l7-7 7 7"/>'), chev: svg('<path d="M9 6l6 6-6 6"/>'),
+  file: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>'),
+  users: svg('<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>'),
+  db: svg('<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/>'),
+  expand: svg('<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>'), shrink: svg('<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>'),
+  target: svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>'),
+  list: svg('<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'),
+};
+$("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New company"; $("sendBtn").innerHTML = I.send; $("wideBtn").innerHTML = I.expand;
+const TABS = {assets:[I.file,"Assets"], outreach:[I.users,"Outreach"], data:[I.db,"Data"]};
+document.querySelectorAll("[role=tab]").forEach(b => b.innerHTML = TABS[b.dataset.tab][0] + TABS[b.dataset.tab][1] + (b.dataset.tab==="outreach" ? '<span id="flagBadge"></span>' : ""));
+let tid = localStorage.tid, tab = "assets", tenants = [];
 
 async function loadTenants(){
-  const ts = await api("/api/tenants");
-  $("tenant").innerHTML = ts.map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join("") || `<option value="">(none yet)</option>`;
-  if(!ts.find(t=>t.id===tid)) tid = ts[0]?.id;
-  if(tid) $("tenant").value = tid;
-  refresh();
+  tenants = await api("/api/tenants");
+  if(!tenants.find(t=>t.id===tid)) tid = tenants[0]?.id;
+  renderTenants(); refresh();
 }
-$("tenant").onchange = e => { tid = localStorage.tid = e.target.value; refresh(); };
-$("newTenant").onclick = async () => {
-  const name = prompt("Company name"); if(!name) return;
-  const website = prompt("Website (optional)", "https://");
-  const t = await json("/api/tenants", {name, website: website && website !== "https://" ? website : null});
+function renderTenants(){
+  $("cos").innerHTML = tenants.map(t=>`<button class="co${t.id===tid?" on":""}" data-id="${t.id}"><i>${esc((t.name||"?")[0].toUpperCase())}</i><span>${esc(t.name)}</span></button>`).join("") || `<p class="none">None yet</p>`;
+  $("cos").querySelectorAll(".co").forEach(b => b.onclick = () => { tid = localStorage.tid = b.dataset.id; renderTenants(); refresh(); });
+  const t = tenants.find(t=>t.id===tid);
+  $("coName").textContent = t?.name || "No company";
+  $("coSite").textContent = t?.website ? t.website.replace(/^https?:\/\//,"") : ""; $("coSite").href = t?.website || "#";
+}
+$("newTenant").onclick = () => { $("ndForm").reset(); $("nd").showModal(); };
+$("nd").onclose = async () => {
+  if($("nd").returnValue !== "ok") return;
+  const name = $("ndName").value.trim(), website = $("ndSite").value.trim() || null; if(!name) return;
+  const t = await json("/api/tenants", {name, website});
   tid = localStorage.tid = t.id; await loadTenants();
   $("input").value = `Our company is ${name}${t.website ? " ("+t.website+")" : ""}. Research us and build the ICP, GTM strategy and the list of assets you need.`;
+  $("input").focus(); grow();
 };
 document.querySelectorAll("[role=tab]").forEach(b => b.onclick = () => {
   tab = b.dataset.tab;
   document.querySelectorAll("[role=tab]").forEach(x => x.setAttribute("aria-selected", x===b));
   document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id===tab));
-  refresh();
+  loadPanel();
 });
+$("wideBtn").onclick = () => { const w = document.body.classList.toggle("wide"); $("wideBtn").innerHTML = w ? I.shrink : I.expand; $("wideBtn").title = w ? "Show chat" : "Expand panel"; };
 
+const thread = () => $("log").querySelector(".thread") || ($("log").innerHTML = '<div class="thread"></div>', $("log").firstChild);
 function renderMsg(m){
-  const d = document.createElement("div"); d.className = "msg " + m.role; d.textContent = m.content;
-  if(m.tools?.length){
-    const det = document.createElement("details");
-    det.innerHTML = `<summary>${m.tools.length} tool call(s)</summary>` + m.tools.map(t=>`<pre><b>${esc(t.tool)}</b> ${esc(JSON.stringify(t.args))}\n→ ${esc(t.result)}</pre>`).join("");
-    d.appendChild(det);
+  const d = document.createElement("div");
+  if(m.role === "user"){ d.className = "msg-user"; d.textContent = m.content; }
+  else {
+    d.className = "msg-ai";
+    d.innerHTML = `<span class="av">${I.spark}</span><div class="ai-body"><div class="prose${m.error?" err":""}"></div></div>`;
+    d.querySelector(".prose").textContent = m.content;
+    if(m.tools?.length) d.querySelector(".ai-body").insertAdjacentHTML("afterbegin", `<details class="trace"><summary>${I.chev}Used ${m.tools.length} tool${m.tools.length>1?"s":""}</summary>` +
+      m.tools.map(t=>`<pre><b>${esc(t.tool)}</b> ${esc(JSON.stringify(t.args))}\n→ ${esc(t.result)}</pre>`).join("") + `</details>`);
   }
-  $("log").appendChild(d); $("log").scrollTop = 1e9;
+  thread().appendChild(d); $("log").scrollTop = 1e9;
 }
-async function refresh(){
-  if(!tid){ $("log").innerHTML = `<p class="empty">Create a company to start.</p>`; return; }
-  if(tab==="chat"){ $("log").innerHTML=""; (await api(`/api/tenants/${tid}/chat`)).forEach(renderMsg); }
+const STARTS = [
+  [I.target, "Research & strategy", "Research the company, build ICPs, personas and the GTM strategy.", "Research our company and build the ICP, GTM strategy and the list of assets you need."],
+  [I.file, "What assets do you need?", "List the case studies, decks and proof the outreach should use.", "Which assets do you still need from us, and why?"],
+  [I.users, "Outreach status", "Who replied, who needs attention, what's planned next.", "Summarise outreach: who replied, what's flagged and what happens next."],
+  [I.list, "Adjust the plan", "Change targeting, tone or cadence in plain words.", "Show me the current strategy and suggest what to tighten."],
+];
+function hello(){
+  $("log").innerHTML = tid ? `<div class="hello"><h1>What should your <span class="serif">agent</span> work on?</h1>
+    <p>Chat is how you run it. Everything it builds shows up in the panel on the right.</p>
+    <div class="starts">${STARTS.map(([ic,b,s,q],i)=>`<button class="start" data-i="${i}"><i>${ic}</i><span><b>${b}</b><span>${s}</span></span></button>`).join("")}</div></div>`
+    : `<div class="hello"><h1>Add a <span class="serif">company</span> to begin.</h1><p>The agent researches it, builds the plan, and runs outreach from there.</p><button class="btn primary" onclick="$('newTenant').click()">${I.plus}New company</button></div>`;
+  $("log").querySelectorAll(".start").forEach(b => b.onclick = () => { $("input").value = STARTS[b.dataset.i][3]; $("input").focus(); grow(); });
+}
+async function loadChat(){
+  const msgs = await api(`/api/tenants/${tid}/chat`);
+  if(!msgs.length) return hello();
+  $("log").innerHTML = ""; msgs.forEach(renderMsg);
+}
+async function loadPanel(){
+  if(!tid) return;
   if(tab==="assets") renderAssets(await api(`/api/tenants/${tid}/data`));
   if(tab==="data") renderData(await api(`/api/tenants/${tid}/data`));
   if(tab==="outreach"){ loadUnipile(); loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); }
+}
+async function refresh(){
+  if(!tid){ hello(); return; }
+  await Promise.all([loadChat(), loadPanel()]);
 }
 
 async function loadUnipile(){ renderUnipile(await api(`/api/tenants/${tid}/unipile`)); }
@@ -150,20 +317,20 @@ function renderUnipile(s, msg=""){
   const opts = (kind, cur) => `<option value="">First connected ${kind} account</option>` + s.accounts.filter(a=>a.kind===kind)
     .map(a=>`<option value="${esc(a.id)}" ${a.id===cur?"selected":""}>${esc(a.name||a.id)} (${esc(a.provider)})</option>`).join("");
   $("unipileCard").innerHTML = `
-    <div class="row"><b>Sending accounts</b><span class="muted">${s.own_key ? `This company's own Unipile key (${esc(s.key_hint)})` : "Shared Unipile key"}</span></div>
-    ${s.error ? `<div class="f-action" style="margin-top:6px">Unipile: ${esc(s.error)}</div>` : ""}
-    <div class="row" style="margin-top:8px">
-      <input type="password" id="uKey" autocomplete="off" style="flex:1;min-width:260px" aria-label="Unipile API key" placeholder="${s.own_key ? "Paste a new key to replace it" : "Paste this company's Unipile API key to send from their accounts"}">
-      <button id="uKeySave">Save key</button>${s.own_key ? '<button id="uKeyClear">Use shared key</button>' : ""}
+    <div class="row"><h3>Sending accounts</h3><span class="pill">${s.own_key ? `Own Unipile key · ${esc(s.key_hint)}` : "Shared Unipile key"}</span></div>
+    ${s.error ? `<div class="pill f-action" style="margin-top:8px">Unipile: ${esc(s.error)}</div>` : ""}
+    <div class="row" style="margin-top:12px">
+      <input class="input" type="password" id="uKey" autocomplete="off" style="flex:1;min-width:220px" aria-label="Unipile API key" placeholder="${s.own_key ? "Paste a new key to replace it" : "Paste this company's Unipile API key to send from their accounts"}">
+      <button class="btn" id="uKeySave">Save key</button>${s.own_key ? '<button class="btn ghost" id="uKeyClear">Use shared key</button>' : ""}
     </div>
-    <div class="row" style="margin-top:8px">
-      <label>LinkedIn <select id="uLi">${opts("linkedin", s.linkedin_account)}</select></label>
-      <label>Email <select id="uEm">${opts("email", s.email_account)}</select></label>
-      <button id="uAcct">Save accounts</button>
+    <div class="row" style="margin-top:10px">
+      <label class="field" style="flex:1;min-width:160px"><span>LinkedIn</span><select class="input" id="uLi">${opts("linkedin", s.linkedin_account)}</select></label>
+      <label class="field" style="flex:1;min-width:160px"><span>Email</span><select class="input" id="uEm">${opts("email", s.email_account)}</select></label>
+      <button class="btn" id="uAcct" style="align-self:flex-end">Save accounts</button>
     </div>
-    ${s.webhook_url ? `<div class="row" style="margin-top:8px"><span class="muted">Webhook URL (add in ${s.own_key ? "this company's" : "the shared"} Unipile dashboard; events: message.new, relation.new, email.new, email.new.bounce)</span>
-      <input readonly id="uHook" value="${esc(s.webhook_url)}" style="flex:1;min-width:260px" aria-label="Webhook URL" onclick="this.select()"><button id="uHookCopy">Copy</button></div>` : ""}
-    <div id="uMsg" class="muted">${esc(msg)}</div>`;
+    ${s.webhook_url ? `<div class="field" style="margin-top:12px"><span>Webhook URL <span class="muted" style="font-weight:400">· add in ${s.own_key ? "this company's" : "the shared"} Unipile dashboard; events: message.new, relation.new, email.new, email.new.bounce</span></span>
+      <div class="row"><input class="input" readonly id="uHook" value="${esc(s.webhook_url)}" style="flex:1;min-width:220px;font:12px var(--mono)" aria-label="Webhook URL" onclick="this.select()"><button class="btn" id="uHookCopy">Copy</button></div></div>` : ""}
+    <div id="uMsg" class="msgline">${esc(msg)}</div>`;
   const put = async (body, btn) => {
     btn.disabled = true;
     try { const r = await json(`/api/tenants/${tid}/unipile`, body, "PUT"); renderUnipile(r, r.warning || "Saved."); }
@@ -174,13 +341,20 @@ function renderUnipile(s, msg=""){
   if(s.webhook_url) $("uHookCopy").onclick = () => navigator.clipboard.writeText(s.webhook_url).then(() => $("uMsg").textContent = "Webhook URL copied.");
   $("uAcct").onclick = e => put({linkedin_account:$("uLi").value, email_account:$("uEm").value}, e.target);
 }
+
+const grow = () => { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 220) + "px"; $("sendBtn").disabled = !t.value.trim(); };
+$("input").oninput = grow;
 $("sendForm").onsubmit = async e => {
   e.preventDefault(); const text = $("input").value.trim(); if(!text || !tid) return;
-  renderMsg({role:"user", content:text}); $("input").value = ""; $("sendBtn").disabled = true;
-  const wait = document.createElement("div"); wait.className="msg assistant muted"; wait.textContent="Working… (research runs can take a few minutes)"; $("log").appendChild(wait);
+  if(!$("log").querySelector(".thread")) $("log").innerHTML = "";
+  renderMsg({role:"user", content:text}); $("input").value = ""; grow(); $("sendBtn").disabled = true;
+  const wait = document.createElement("div"); wait.className = "pending";
+  wait.innerHTML = `<span class="av">${I.spark}</span><div><span class="shimmer">Working…</span><small>0s · research runs can take a few minutes</small></div>`;
+  thread().appendChild(wait); $("log").scrollTop = 1e9;
+  const t0 = Date.now(), timer = setInterval(() => wait.querySelector("small").textContent = `${Math.round((Date.now()-t0)/1000)}s · research runs can take a few minutes`, 1000);
   try { await json(`/api/tenants/${tid}/chat`, {message:text}); wait.remove(); refresh(); }
-  catch(err){ wait.remove(); renderMsg({role:"assistant", content:"Error: "+err.message}); }
-  finally { $("sendBtn").disabled = false; }
+  catch(err){ wait.remove(); renderMsg({role:"assistant", content:"Error: "+err.message, error:true}); }
+  finally { clearInterval(timer); grow(); }
 };
 $("input").onkeydown = e => { if(e.key==="Enter" && !e.shiftKey){ e.preventDefault(); $("sendForm").requestSubmit(); } };
 
@@ -188,23 +362,25 @@ async function upload(file, requestId, btn){
   if(!file) return; const fd = new FormData(); fd.append("file", file); if(requestId) fd.append("request_id", requestId);
   btn.disabled = true; btn.textContent = "Evaluating…";
   try { await api(`/api/tenants/${tid}/assets`, {method:"POST", body:fd}); } catch(err){ alert(err.message); }
-  refresh();
+  loadPanel();
 }
 $("freeUpload").onclick = e => upload($("freeFile").files[0], null, e.target);
+const empty = t => `<div class="card empty">${t}</div>`;
 function renderAssets(d){
   const reqs = [...d.asset_requests].sort((a,b)=>a.priority-b.priority);
   $("requests").innerHTML = reqs.length ? reqs.map(r=>`<div class="card"><div class="row">
-      <b>${esc(r.name)}</b><span class="pill p${r.priority}">P${r.priority}</span><span class="pill ${r.status}">${esc(r.status)}</span>
-      <span class="muted">${esc(r.asset_type)}</span>
-      <span style="margin-left:auto"><input type="file" id="f-${r.id}" aria-label="File for ${esc(r.name)}"><button data-req="${r.id}">Upload</button></span></div>
-      <div class="muted">${esc(r.why)}</div></div>`).join("") : `<p class="muted">None yet. Ask the agent in Chat to build the strategy, and it will list the assets it needs.</p>`;
+      <h3>${esc(r.name)}</h3><span class="pill p${r.priority}">P${r.priority}</span><span class="pill ${r.status}">${esc(r.status)}</span>
+      <span class="muted" style="font-size:12.5px">${esc(r.asset_type)}</span></div>
+      <p class="muted" style="margin-top:6px">${esc(r.why)}</p>
+      <div class="row" style="margin-top:10px"><input type="file" id="f-${r.id}" aria-label="File for ${esc(r.name)}" style="flex:1"><button class="btn sm" data-req="${r.id}">Upload</button></div></div>`).join("")
+    : empty("None yet. Ask the agent to build the strategy, and it will list the assets it needs.");
   $("requests").querySelectorAll("button[data-req]").forEach(b => b.onclick = () => upload($("f-"+b.dataset.req).files[0], b.dataset.req, b));
-  $("assetList").innerHTML = d.assets.map(a=>{ const ev=a.evaluation||{}; return `<div class="card"><div class="row"><span class="score">${a.score ?? "–"}</span><b>${esc(a.filename)}</b><span class="muted">${esc(ev.asset_type)}</span></div>
+  $("assetList").innerHTML = d.assets.map(a=>{ const ev=a.evaluation||{}; return `<div class="card"><div class="row"><span class="score">${a.score ?? "–"}</span><div style="min-width:0"><h3>${esc(a.filename)}</h3><span class="muted" style="font-size:12.5px">${esc(ev.asset_type)}</span></div></div>
     <p>${esc(ev.summary)}</p>
-    <details><summary>Strengths, gaps, suggested edits, extracted proof</summary><pre class="json">${esc(JSON.stringify({strengths:ev.strengths,gaps:ev.gaps,suggested_edits:ev.suggested_edits,best_used_for:ev.best_used_for,extracted:a.extracted},null,2))}</pre></details></div>`}).join("") || `<p class="muted">Nothing uploaded yet.</p>`;
+    <details><summary>Strengths, gaps, suggested edits, extracted proof</summary><pre class="json">${esc(JSON.stringify({strengths:ev.strengths,gaps:ev.gaps,suggested_edits:ev.suggested_edits,best_used_for:ev.best_used_for,extracted:a.extracted},null,2))}</pre></details></div>`}).join("") || empty("Nothing uploaded yet.");
 }
 function renderData(d){
-  $("dataView").innerHTML = Object.entries(d).map(([t,rows])=>`<div class="card"><h2>${t} (${rows.length})</h2>${rows.length?`<pre class="json">${esc(JSON.stringify(rows,null,2))}</pre>`:'<span class="muted">empty</span>'}</div>`).join("");
+  $("dataView").innerHTML = Object.entries(d).map(([t,rows])=>`<div class="card"><div class="row"><h3>${esc(t)}</h3><span class="pill">${rows.length}</span></div>${rows.length?`<pre class="json">${esc(JSON.stringify(rows,null,2))}</pre>`:''}</div>`).join("");
 }
 
 const fmt = t => t ? new Date(t).toLocaleString([], {weekday:"short", day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"}) : "–";
@@ -217,51 +393,52 @@ $("sheetUpload").onclick = async e => {
   try { const r = await api(`/api/tenants/${tid}/prospects`, {method:"POST", body:fd});
         $("importResult").textContent = `Added ${r.added}, ${r.duplicates} already there` + (r.skipped.length ? `, skipped: ${r.skipped.join("; ")}` : "") + ". The agent is starting on them now.";
   } catch(err){ $("importResult").textContent = "Error: " + err.message; }
-  e.target.disabled = false; refresh();
+  e.target.disabled = false; loadPanel();
 };
+const metric = (v, k, x, err) => `<div class="card metric${err?" err":""}" ${err?`title="${esc(err)}"`:""}><b>${v}</b><span>${k}</span><small>${x}</small></div>`;
 async function loadCards(){
-  $("cards").innerHTML = (await api(`/api/tenants/${tid}/cards`)).map(c=>`<div class="card" title="${esc(c.error||"")}"><b>${c.error?"error":esc(c.value??"–")}</b><span class="muted">${esc(c.title)}</span><small>${esc(c.explanation)}</small></div>`).join("");
+  $("cards").innerHTML = (await api(`/api/tenants/${tid}/cards`)).map(c=>metric(c.error?"Error":esc(c.value??"–"), esc(c.title), esc(c.explanation), c.error)).join("");
 }
 function renderProspects(ps){
   prospects = ps;
-  const by = s => ps.filter(p=>p.status===s).length, flags = ps.filter(p=>p.flag_level).length;
-  $("flagBadge").innerHTML = ps.some(p=>p.flag_level==="action") ? `<span class="badge">${ps.filter(p=>p.flag_level==="action").length}</span>` : "";
+  const by = s => ps.filter(p=>p.status===s).length, flags = ps.filter(p=>p.flag_level).length, act = ps.filter(p=>p.flag_level==="action").length;
+  $("flagBadge").innerHTML = act ? `<span class="badge">${act}</span>` : "";
   $("stats").innerHTML = [["Prospects",ps.length,"Everyone uploaded."],["Working",by("new")+by("active"),"Outreach in progress, no reply yet."],
     ["Replied",by("engaged"),"They wrote back; the agent is talking to them."],["Meetings",by("meeting"),"A meeting is booked."],
     ["Flags",flags,"Something needs your look (any flag level)."],["Closed",by("completed")+by("not_interested")+by("do_not_contact"),"Done, not interested, or do not contact."]]
-    .map(([k,v,x])=>`<div class="card"><b>${v}</b><span class="muted">${k}</span><small>${x}</small></div>`).join("");
+    .map(([k,v,x])=>metric(v,k,x)).join("");
   $("prospects").innerHTML = ps.map(p=>`<tr data-id="${p.id}">
-    <td><b>${esc(p.name||p.email)}</b><div class="muted">${esc([p.title,p.company].filter(Boolean).join(" · "))}</div></td>
+    <td><b style="font-weight:600">${esc(p.name||p.email)}</b><div class="muted">${esc([p.title,p.company].filter(Boolean).join(" · "))}</div></td>
     <td><span class="pill s-${p.status}">${esc(p.status)}</span>${p.paused?' <span class="pill">paused</span>':""}</td>
-    <td>${p.flag_level?`<span class="pill f-${p.flag_level}">${esc(p.flag_level)}</span><div>${esc(p.flag_reason)}</div>`:""}</td>
+    <td>${p.flag_level?`<span class="pill f-${p.flag_level}">${esc(p.flag_level)}</span><div class="muted" style="margin-top:4px">${esc(p.flag_reason)}</div>`:""}</td>
     <td class="muted">${esc(p.li_state||"–")}</td>
-    <td>${p.sent} / ${p.replies}<div class="muted">${fmt(p.last_touch)}</div></td>
-    <td>${replying(p) ? `<div><b>Replied, answering ~${fmt(p.next_action_at)}</b></div>` : `<div>${p.next_action_at && !p.paused ? fmt(p.next_action_at) : "–"}</div><div class="muted">${esc(p.plan||"")}</div>`}</td></tr>`).join("")
-    || `<tr><td colspan="6" class="empty">No prospects yet. Upload a sheet above.</td></tr>`;
+    <td class="num">${p.sent} / ${p.replies}<div class="muted">${fmt(p.last_touch)}</div></td>
+    <td>${replying(p) ? `<b style="font-weight:600">Replied, answering ~${fmt(p.next_action_at)}</b>` : `<div>${p.next_action_at && !p.paused ? fmt(p.next_action_at) : "–"}</div><div class="muted">${esc(p.plan||"")}</div>`}</td></tr>`).join("")
+    || `<tr><td colspan="6"><div class="empty">No prospects yet. Upload a sheet above.</div></td></tr>`;
   $("prospects").querySelectorAll("tr[data-id]").forEach(r => r.onclick = () => openProspect(r.dataset.id));
 }
 async function openProspect(id){
   location.hash = "p=" + id;
   const {prospect:p, touches} = await api(`/api/prospects/${id}`);
   $("pdName").textContent = p.name || p.email;
-  const op = async o => { await json(`/api/prospects/${id}/op`, {op:o}); openProspect(id); refresh(); };
+  const op = async o => { await json(`/api/prospects/${id}/op`, {op:o}); openProspect(id); loadPanel(); };
   $("pdBtns").innerHTML = "";
   [[p.paused?"resume":"pause", p.paused?"Resume":"Pause"],["run","Run now"],...(p.flag_level?[["resolve","Resolve flag"]]:[])].forEach(([o,l])=>{
-    const b = document.createElement("button"); b.textContent = l; b.onclick = () => op(o); $("pdBtns").appendChild(b); });
+    const b = document.createElement("button"); b.className = "btn sm" + (o==="run"?" primary":""); b.textContent = l; b.onclick = () => op(o); $("pdBtns").appendChild(b); });
   const label = {out:"You", in:"Them", event:""};
   $("pdBody").innerHTML = `
-    <p class="muted">${esc([p.title,p.company,p.email,p.li_state&&("LinkedIn: "+p.li_state)].filter(Boolean).join(" · "))}${p.linkedin_url?` · <a href="${esc(p.linkedin_url)}" target="_blank" rel="noopener">profile</a>`:""}</p>
-    <p><b>Objective:</b> ${esc(p.objective)} · <span class="pill s-${p.status}">${esc(p.status)}</span></p>
-    ${p.flag_level?`<div class="card"><span class="pill f-${p.flag_level}">${esc(p.flag_level)}</span> ${esc(p.flag_reason)}</div>`:""}
-    <div class="card">${replying(p) ? `<b>Replied, answering ~${fmt(p.next_action_at)}</b>` : `<b>Next check-in ${p.paused?"(paused)":fmt(p.next_action_at)}</b><div>${esc(p.plan||"Not planned yet")}</div>`}</div>
-    <div class="tl">${touches.map(t=>`<div class="t ${t.direction}"><small>${fmt(t.created_at)} · ${t.channel==="agent"?"agent note":esc(t.channel)} ${label[t.direction]?"· "+label[t.direction]:""}${t.subject?" · "+esc(t.subject):""}</small>${esc(t.body)}</div>`).join("") || '<p class="muted">No activity yet.</p>'}</div>`;
+    <p class="muted" style="font-size:13px">${esc([p.title,p.company,p.email,p.li_state&&("LinkedIn: "+p.li_state)].filter(Boolean).join(" · "))}${p.linkedin_url?` · <a href="${esc(p.linkedin_url)}" target="_blank" rel="noopener">profile</a>`:""}</p>
+    <div class="row"><span class="label">Objective</span><span>${esc(p.objective)}</span><span class="pill s-${p.status}">${esc(p.status)}</span></div>
+    ${p.flag_level?`<div class="card row"><span class="pill f-${p.flag_level}">${esc(p.flag_level)}</span><span>${esc(p.flag_reason)}</span></div>`:""}
+    <div class="card">${replying(p) ? `<h3>Replied, answering ~${fmt(p.next_action_at)}</h3>` : `<h3>Next check-in ${p.paused?"(paused)":fmt(p.next_action_at)}</h3><p class="muted" style="margin-top:4px">${esc(p.plan||"Not planned yet")}</p>`}</div>
+    <div class="tl">${touches.map(t=>`<div class="t ${t.direction}"><small>${fmt(t.created_at)} · ${t.channel==="agent"?"agent note":esc(t.channel)} ${label[t.direction]?"· "+label[t.direction]:""}${t.subject?" · "+esc(t.subject):""}</small>${esc(t.body)}</div>`).join("") || '<div class="empty">No activity yet.</div>'}</div>`;
   if(!$("pd").open) $("pd").showModal();
 }
 $("pdClose").onclick = () => { $("pd").close(); };
 $("pd").onclose = () => history.replaceState(null, "", location.pathname);
 setInterval(async () => { if(tab==="outreach" && tid && !document.hidden){ loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); } }, 30000);
 if(location.hash.startsWith("#p=")){ document.querySelector('[data-tab=outreach]').click(); openProspect(location.hash.slice(3)); }
-loadTenants();
+grow(); loadTenants();
 </script>
 </body>
 </html>
