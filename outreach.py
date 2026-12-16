@@ -234,6 +234,10 @@ How you work (defaults):
 - Times below are in {tz}. You work 24/7, weekends and nights included: never hold a message back for office hours or a weekday."""
 
 
+def _booking(tid) -> str | None:
+    return db.q("select booking_url u from gtm.tenants where id=%s", (tid,))[0]["u"]
+
+
 def _instructions(tid) -> str | None:
     return db.q("select outreach_instructions i from gtm.tenants where id=%s", (tid,))[0]["i"]
 
@@ -307,6 +311,8 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
              "actions_allowed_now": can or ["none"], "blocked": notes, "attachable_assets": files}
     prompt = (f"NOW: {dt.datetime.now(TZ):%A %d %b %Y %H:%M} ({TZ.key})\nWOKEN BECAUSE: {reason}\n\nOBJECTIVE: {p['objective']}\n\n"
               f"STANDING INSTRUCTIONS: {_instructions(p['tenant_id']) or '(none)'}\n\n"
+              f"BOOKING LINK: {_booking(p['tenant_id']) or '(none: propose times in plain words)'} -- never in a first touch; "
+              "share it once they show interest or ask when to meet, so they can pick a slot themselves.\n\n"
               f"PROSPECT: {json.dumps({k: p[k] for k in ('name', 'title', 'company', 'data')}, default=str)}\n"
               f"RESEARCH: {json.dumps(p['research'], default=str)[:10000]}\n\nSTATE: {json.dumps(state, default=str)}\n\n"
               f"TIMELINE (oldest first):\n{ts_text}\n\nCOMPANY CONTEXT: {_company_context(p['tenant_id'])}")
@@ -383,7 +389,7 @@ def step(pid, reason: str):
     try:
         p = _get(pid)
         db.current_tenant.set(p["tenant_id"])  # Unipile calls use this company's key + accounts
-        if p["paused"] or p["status"] == "do_not_contact":
+        if p["paused"] or p["status"] == "do_not_contact" or                 db.q("select 1 from gtm.tenants where id=%s and outreach_paused", (p["tenant_id"],)):
             return
         if p["research"] is None:
             research(p)
@@ -531,7 +537,7 @@ def tick() -> dict:
             _sync_then_step(p)
         due = db.q("select id, status from gtm.prospects where not paused and status <> 'do_not_contact' "
                    "and (status in ('new','active','engaged') or reply_pending_at is not null) "
-                   "and next_action_at <= now() order by reply_pending_at is null, next_action_at limit 10")
+                   "and next_action_at <= now() and tenant_id not in (select id from gtm.tenants where outreach_paused) order by reply_pending_at is null, next_action_at limit 10")
         for r in due:
             step(r["id"], "new prospect: research is done, plan and make the first move" if r["status"] == "new"
                  else "scheduled check-in: your own follow-up reminder fired")

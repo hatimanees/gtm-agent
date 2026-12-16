@@ -30,7 +30,7 @@ TICK_TOKEN = os.environ.get("TICK_TOKEN", "")  # shared secret for cron + webhoo
 OPEN_PATHS = ("/healthz", "/api/tick", "/api/webhooks/")
 PUBLIC = {"/", "/healthz", "/api/auth/signup", "/api/auth/login", "/api/auth/logout"}
 SESSION_DAYS = 30
-TENANT_COLS = "id, name, website, created_at"   # never select * : tenants holds the encrypted Unipile key
+TENANT_COLS = "id, name, website, created_at, outreach_paused, booking_url"   # never select * : tenants holds the encrypted Unipile key
 
 
 current_user: contextvars.ContextVar[str] = contextvars.ContextVar("current_user")
@@ -168,6 +168,32 @@ def history(tid: str):
 def chat(tid: str, body: Chat):  # sync def -> runs in threadpool, long agent runs don't block the server
     _tenant(tid)
     return agent.run(tid, body.message)
+
+
+@app.post("/api/tenants/{tid}/chat/stop")
+def chat_stop(tid: str):
+    _tenant(tid)
+    agent.STOP.add(tid)
+    return {"ok": True}
+
+
+class Settings(BaseModel):
+    outreach_paused: bool | None = None
+    booking_url: str | None = None  # "" clears it
+
+
+@app.patch("/api/tenants/{tid}")
+def tenant_settings(tid: str, body: Settings):
+    _tenant(tid)
+    vals = body.model_dump(exclude_none=True)
+    if "booking_url" in vals:
+        url = vals["booking_url"].strip()
+        if url and not url.startswith(("https://", "http://")):
+            raise HTTPException(400, "booking link must start with https://")
+        vals["booking_url"] = url or None
+    for k, v in vals.items():  # k is a pydantic field name, never user text
+        db.q(f"update gtm.tenants set {k}=%s where id=%s", (v, tid))
+    return db.q(f"select {TENANT_COLS} from gtm.tenants where id=%s", (tid,))[0]
 
 
 @app.get("/api/tenants/{tid}/data")

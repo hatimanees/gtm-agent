@@ -75,6 +75,15 @@
   .av{display:grid;place-items:center;width:28px;height:28px;border-radius:9px;background:var(--ink);color:#fff;margin-top:1px} .av svg{width:14px;height:14px}
   .ai-body{min-width:0;display:grid;gap:12px}
   .prose{font-size:14.5px;line-height:1.62;white-space:pre-wrap;overflow-wrap:anywhere}
+  .prose b{font-weight:600} .prose code{font:12.5px var(--mono);background:var(--sunken);padding:1px 5px;border-radius:5px} .prose a{text-decoration:underline}
+  .msg-user::selection{background:#fff;color:var(--ink)}
+  .msg-user{position:relative} .msg-user .copy{position:absolute;right:calc(100% + 6px);bottom:2px}
+  .copy{display:grid;place-items:center;width:28px;height:28px;border-radius:8px;color:var(--faint);opacity:0;transition:opacity .15s,background .15s}
+  .copy svg{width:14px;height:14px} .copy:hover{background:var(--hover);color:var(--ink)} .msg-user:hover .copy,.msg-ai:hover .copy,.copy:focus-visible{opacity:1}
+  .ai-body .copy{justify-self:start;margin:-8px 0 0 -6px}
+  .att{display:inline-flex;align-items:center;gap:4px;max-width:240px;font-size:12px;color:var(--ink-2);background:var(--sunken);border-radius:8px;padding:3px 4px 3px 9px}
+  .att:empty{display:none} .att span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .att button{width:18px;height:18px;border-radius:5px;color:var(--muted)} .att button:hover{background:var(--hover)}
+  .compose-bar .btn.icon svg{width:17px;height:17px}
   .prose.err{padding:10px 12px;border-radius:12px;background:var(--bad-bg);color:var(--bad);font-size:13.5px}
   details.trace{justify-self:start;max-width:100%;border-radius:12px;box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
   .trace summary{display:flex;align-items:center;gap:8px;height:34px;padding:0 12px 0 10px;font-size:12.5px;color:var(--muted);cursor:pointer;list-style:none;transition:color .15s,background .15s}
@@ -201,7 +210,8 @@
   <div class="compose-wrap"><form class="compose-in" id="sendForm">
     <div class="compose">
       <textarea id="input" rows="1" placeholder="Ask your agent to research, plan or adjust outreach…" aria-label="Message"></textarea>
-      <div class="compose-bar"><span class="hint"><kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line</span>
+      <div class="compose-bar"><button type="button" class="btn ghost icon sm" id="attachBtn" title="Attach image, video, audio, PDF or text (max 20 MB)" aria-label="Attach file"></button>
+        <input type="file" id="attachFile" hidden accept="image/*,video/*,audio/*,application/pdf,text/*,.csv,.md"><span class="att" id="attachName"></span><span class="hint"><kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line</span>
         <button class="send" id="sendBtn" aria-label="Send"></button></div>
     </div>
   </form></div>
@@ -211,17 +221,20 @@
   <div class="tabs" role="tablist">
     <button class="tab" role="tab" data-tab="assets" aria-selected="true"></button>
     <button class="tab" role="tab" data-tab="outreach" aria-selected="false"></button>
-    <button class="tab" role="tab" data-tab="data" aria-selected="false"></button>
     <button class="btn ghost icon sm" id="wideBtn" title="Expand panel" aria-label="Expand panel"></button>
   </div>
   <div class="pbody">
     <section id="assets" class="on">
+      <div class="sec-h"><h2>Meeting booking link</h2></div>
+      <div class="card"><div class="row"><input class="input" id="bookUrl" style="flex:1;min-width:200px" placeholder="https://cal.com/you/intro or your Calendly link" aria-label="Booking link"><button class="btn primary sm" id="bookSave">Save</button></div>
+        <div class="msgline" id="bookMsg">Outreach shares it with prospects once they're interested, so they pick a slot themselves.</div></div>
       <div class="sec-h"><h2>Assets the agent needs</h2></div><div class="stack" id="requests"></div>
       <div class="sec-h"><h2>Upload any other asset</h2></div>
       <div class="card row"><input type="file" id="freeFile" aria-label="Upload asset" style="flex:1"><button class="btn primary sm" id="freeUpload">Upload &amp; evaluate</button></div>
       <div class="sec-h"><h2>Uploaded &amp; evaluated</h2></div><div class="stack" id="assetList"></div>
     </section>
     <section id="outreach">
+      <div class="card row" id="pauseCard"></div>
       <div class="card" id="unipileCard"></div>
       <div class="card">
         <h3>Add prospects</h3>
@@ -238,7 +251,6 @@
       <div class="card tbl"><table><thead><tr><th>Prospect</th><th>Status</th><th>Flag</th><th>LinkedIn</th><th>Sent / replies</th><th>Next check-in &amp; plan</th></tr></thead>
         <tbody id="prospects"></tbody></table></div>
     </section>
-    <section id="data"><div class="stack" id="dataView"></div></section>
   </div>
 </aside>
 
@@ -282,10 +294,14 @@ const I = {
   expand: svg('<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>'), shrink: svg('<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>'),
   target: svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>'),
   plug: svg('<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/>'),
+  clip: svg('<path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/>'),
+  stop: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg>',
+  copy: svg('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
+  check: svg('<path d="M5 12l5 5 9-10"/>'),
   list: svg('<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'),
 };
-$("intgBtn").querySelector("i").innerHTML = I.plug; $("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New strategy"; $("sendBtn").innerHTML = I.send; $("wideBtn").innerHTML = I.expand;
-const TABS = {assets:[I.file,"Assets"], outreach:[I.users,"Outreach"], data:[I.db,"Data"]};
+$("intgBtn").querySelector("i").innerHTML = I.plug; $("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New strategy"; $("sendBtn").innerHTML = I.send; $("attachBtn").innerHTML = I.clip; $("wideBtn").innerHTML = I.expand;
+const TABS = {assets:[I.file,"Assets"], outreach:[I.users,"Outreach"]};
 document.querySelectorAll("[role=tab]").forEach(b => b.innerHTML = TABS[b.dataset.tab][0] + TABS[b.dataset.tab][1] + (b.dataset.tab==="outreach" ? '<span id="flagBadge"></span>' : ""));
 let tid = localStorage.tid, tab = "assets", tenants = [];
 
@@ -319,13 +335,24 @@ document.querySelectorAll("[role=tab]").forEach(b => b.onclick = () => {
 $("wideBtn").onclick = () => { const w = document.body.classList.toggle("wide"); $("wideBtn").innerHTML = w ? I.shrink : I.expand; $("wideBtn").title = w ? "Show chat" : "Expand panel"; };
 
 const thread = () => $("log").querySelector(".thread") || ($("log").innerHTML = '<div class="thread"></div>', $("log").firstChild);
+// The agent writes light markdown: bold, italics, `code`, headings, bullets, [links](url). Escape first, then format.
+const md = s => esc(s).replace(/^(\s*)[-*] +/gm, "$1• ").replace(/^#{1,6} +(.+)$/gm, "<b>$1</b>")
+  .replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+  .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/gm, "$1<i>$2</i>")
+  .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+function copyBtn(text){
+  const b = document.createElement("button"); b.className = "copy"; b.title = "Copy"; b.setAttribute("aria-label", "Copy message"); b.innerHTML = I.copy;
+  b.onclick = async () => { await navigator.clipboard.writeText(text); b.innerHTML = I.check; setTimeout(() => b.innerHTML = I.copy, 1200); };
+  return b;
+}
 function renderMsg(m){
   const d = document.createElement("div");
-  if(m.role === "user"){ d.className = "msg-user"; d.textContent = m.content; }
+  if(m.role === "user"){ d.className = "msg-user"; d.textContent = m.content; d.appendChild(copyBtn(m.content)); }
   else {
     d.className = "msg-ai";
     d.innerHTML = `<span class="av">${I.spark}</span><div class="ai-body"><div class="prose${m.error?" err":""}"></div></div>`;
-    d.querySelector(".prose").textContent = m.content;
+    d.querySelector(".prose").innerHTML = md(m.content);
+    if(!m.error) d.querySelector(".ai-body").appendChild(copyBtn(m.content));
     if(m.tools?.length) d.querySelector(".ai-body").insertAdjacentHTML("afterbegin", `<details class="trace"><summary>${I.chev}Used ${m.tools.length} tool${m.tools.length>1?"s":""}</summary>` +
       m.tools.map(t=>`<pre><b>${esc(t.tool)}</b> ${esc(JSON.stringify(t.args))}\n→ ${esc(t.result)}</pre>`).join("") + `</details>`);
   }
@@ -349,11 +376,24 @@ async function loadChat(){
   if(!msgs.length) return hello();
   $("log").innerHTML = ""; msgs.forEach(renderMsg);
 }
+const cur = () => tenants.find(t=>t.id===tid) || {};
+async function setTenant(v){ const t = await json(`/api/tenants/${tid}`, v, "PATCH"); tenants = tenants.map(x => x.id===t.id ? t : x); return t; }
+$("bookSave").onclick = async () => {
+  try { const t = await setTenant({booking_url: $("bookUrl").value}); $("bookMsg").textContent = t.booking_url ? "Saved. Outreach shares it with interested prospects." : "Removed."; }
+  catch(err){ $("bookMsg").textContent = "Error: " + err.message; }
+};
+function renderPause(){
+  const p = cur().outreach_paused;
+  $("pauseCard").innerHTML = `<div style="flex:1;min-width:0"><h3>${p ? "Outreach paused" : "Outreach running"}</h3><span class="muted" style="font-size:12.5px">${p
+    ? "Nothing is sent for this strategy until you resume. Replies still sync in." : "Agents send on schedule. Pause stops every message for this strategy."}</span></div>
+    <button class="btn ${p ? "primary" : ""} sm" id="pauseBtn">${p ? "Resume outreach" : "Pause all outreach"}</button>`;
+  $("pauseBtn").onclick = async () => { $("pauseBtn").disabled = true; try { await setTenant({outreach_paused: !p}); } catch(err){ alert(err.message); } renderPause(); };
+}
 async function loadPanel(){
   if(!tid) return;
+  if(tab==="assets"){ $("bookUrl").value = cur().booking_url || ""; }
   if(tab==="assets") renderAssets(await api(`/api/tenants/${tid}/data`));
-  if(tab==="data") renderData(await api(`/api/tenants/${tid}/data`));
-  if(tab==="outreach"){ loadUnipile(); loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); }
+  if(tab==="outreach"){ renderPause(); loadUnipile(); loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); }
 }
 async function refresh(){
   if(!tid){ hello(); return; }
@@ -450,21 +490,54 @@ function renderIntg(s, msg=""){
   });
 }
 
-const grow = () => { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 220) + "px"; $("sendBtn").disabled = !t.value.trim(); };
+let busy = false, stopped = false, attached = null;
+const grow = () => { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 220) + "px"; if(!busy) $("sendBtn").disabled = !t.value.trim() && !attached; };
 $("input").oninput = grow;
+function setAttached(f){
+  attached = f || null; $("attachFile").value = "";
+  $("attachName").innerHTML = attached ? `<span>${esc(attached.name)}</span><button type="button" aria-label="Remove attachment">×</button>` : "";
+  if(attached) $("attachName").querySelector("button").onclick = () => setAttached(null);
+  grow();
+}
+$("attachBtn").onclick = () => $("attachFile").click();
+$("attachFile").onchange = () => {
+  const f = $("attachFile").files[0];
+  if(f && f.size > 20*1024*1024){ alert("Max 20 MB per file."); return setAttached(null); }
+  setAttached(f);
+};
+function setBusy(b){ busy = b; $("sendBtn").innerHTML = b ? I.stop : I.send; $("sendBtn").setAttribute("aria-label", b ? "Stop" : "Send"); $("sendBtn").title = b ? "Stop the agent" : ""; $("sendBtn").disabled = false; grow(); }
 $("sendForm").onsubmit = async e => {
-  e.preventDefault(); const text = $("input").value.trim(); if(!text || !tid) return;
+  e.preventDefault();
+  if(busy){  // Stop: the agent finishes the step it's on, then ends its turn
+    stopped = true; $("sendBtn").disabled = true;
+    const w = $("log").querySelector(".pending .shimmer"); if(w) w.textContent = "Stopping after the current step…";
+    api(`/api/tenants/${tid}/chat/stop`, {method:"POST"}).catch(()=>{});
+    return;
+  }
+  let text = $("input").value.trim(); const file = attached;
+  if((!text && !file) || !tid) return;
   if(!$("log").querySelector(".thread")) $("log").innerHTML = "";
-  renderMsg({role:"user", content:text}); $("input").value = ""; grow(); $("sendBtn").disabled = true;
+  renderMsg({role:"user", content: text + (file ? (text ? "\n" : "") + "📎 " + file.name : "")});
+  $("input").value = ""; setAttached(null); stopped = false; setBusy(true);
   const wait = document.createElement("div"); wait.className = "pending";
-  wait.innerHTML = `<span class="av">${I.spark}</span><div><span class="shimmer">Working…</span><small>0s · research runs can take a few minutes</small></div>`;
+  wait.innerHTML = `<span class="av">${I.spark}</span><div><span class="shimmer">${file ? "Reading your file…" : "Working…"}</span><small>0s · research runs can take a few minutes</small></div>`;
   thread().appendChild(wait); $("log").scrollTop = 1e9;
   const t0 = Date.now(), timer = setInterval(() => wait.querySelector("small").textContent = `${Math.round((Date.now()-t0)/1000)}s · research runs can take a few minutes`, 1000);
-  try { await json(`/api/tenants/${tid}/chat`, {message:text}); wait.remove(); refresh(); }
+  try {
+    if(file){  // reuse the Assets pipeline: stored, evaluated, and attachable by outreach
+      const fd = new FormData(); fd.append("file", file);
+      const a = await api(`/api/tenants/${tid}/assets`, {method:"POST", body:fd});
+      text = (text || "I've attached a file. Take a look and tell me how you'll use it.") +
+        `\n\n[Attached: ${a.filename} (asset ${a.id}), saved to Assets, scored ${a.score ?? "?"}/100. ${a.evaluation?.summary || ""}]`;
+      if(stopped){ wait.remove(); refresh(); return; }
+      wait.querySelector(".shimmer").textContent = "Working…";
+    }
+    await json(`/api/tenants/${tid}/chat`, {message:text}); wait.remove(); refresh();
+  }
   catch(err){ wait.remove(); renderMsg({role:"assistant", content:"Error: "+err.message, error:true}); }
-  finally { clearInterval(timer); grow(); }
+  finally { clearInterval(timer); setBusy(false); }
 };
-$("input").onkeydown = e => { if(e.key==="Enter" && !e.shiftKey){ e.preventDefault(); $("sendForm").requestSubmit(); } };
+$("input").onkeydown = e => { if(e.key==="Enter" && !e.shiftKey){ e.preventDefault(); if(!busy) $("sendForm").requestSubmit(); } };
 
 async function upload(file, requestId, btn){
   if(!file) return; const fd = new FormData(); fd.append("file", file); if(requestId) fd.append("request_id", requestId);
@@ -486,9 +559,6 @@ function renderAssets(d){
   $("assetList").innerHTML = d.assets.map(a=>{ const ev=a.evaluation||{}; return `<div class="card"><div class="row"><span class="score">${a.score ?? "–"}</span><div style="min-width:0"><h3>${esc(a.filename)}</h3><span class="muted" style="font-size:12.5px">${esc(ev.asset_type)}</span></div></div>
     <p>${esc(ev.summary)}</p>
     <details><summary>Strengths, gaps, suggested edits, extracted proof</summary><pre class="json">${esc(JSON.stringify({strengths:ev.strengths,gaps:ev.gaps,suggested_edits:ev.suggested_edits,best_used_for:ev.best_used_for,extracted:a.extracted},null,2))}</pre></details></div>`}).join("") || empty("Nothing uploaded yet.");
-}
-function renderData(d){
-  $("dataView").innerHTML = Object.entries(d).map(([t,rows])=>`<div class="card"><div class="row"><h3>${esc(t)}</h3><span class="pill">${rows.length}</span></div>${rows.length?`<pre class="json">${esc(JSON.stringify(rows,null,2))}</pre>`:''}</div>`).join("");
 }
 
 const fmt = t => t ? new Date(t).toLocaleString([], {weekday:"short", day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"}) : "–";

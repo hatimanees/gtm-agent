@@ -13,6 +13,8 @@ import tools
 MODEL = os.environ.get("GTM_MODEL", "gemini-3.1-pro-preview")
 TZ = ZoneInfo(os.environ.get("SEND_TZ", "Asia/Kolkata"))  # the operator's timezone; outreach uses it too
 MAX_STEPS = 40
+# ponytail: in-process stop flags; move to a DB column if we ever run more than one web instance.
+STOP: set[str] = set()
 HISTORY_TURNS = 20
 
 # Hosted: GEMINI_API_KEY (no service-account file needed). Local: Vertex with ADC as before.
@@ -90,6 +92,9 @@ def _state(tenant: dict) -> str:
     return (f"Tenant: {tenant['name']} ({tenant.get('website') or 'no website given'})\n"
             f"Now: {dt.datetime.now(TZ):%A %d %b %Y %H:%M} ({TZ.key})\n"
             f"Standing outreach instructions: {tenant.get('outreach_instructions') or '(none)'}\n"
+            f"Meeting booking link (the user sets it in the Assets tab; outreach shares it with interested prospects): "
+            f"{tenant.get('booking_url') or '(none: ask the user to add their Cal.com/Calendly link in the Assets tab)'}\n"
+            f"Outreach: {'PAUSED by the user for this whole strategy, nothing is being sent' if tenant.get('outreach_paused') else 'running'}\n"
             "Row counts: " + ", ".join(f"{c['t']}={c['n']}" for c in counts))
 
 
@@ -108,7 +113,12 @@ def run(tenant_id: str, user_text: str) -> dict:
         tools=TOOL_DECLS, automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
 
     trace, reply = [], ""
+    STOP.discard(tenant_id)
     for _ in range(MAX_STEPS):
+        if tenant_id in STOP:  # the user hit Stop; finished tool calls stay done
+            STOP.discard(tenant_id)
+            reply = "(stopped by you" + (f" after {len(trace)} tool call(s)" if trace else "") + "; say 'continue' to resume)"
+            break
         resp = client.models.generate_content(model=MODEL, contents=contents, config=config)
         cand = resp.candidates[0]
         contents.append(cand.content)  # keep as-is: preserves Gemini thought signatures
