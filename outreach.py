@@ -234,6 +234,30 @@ How you work (defaults):
 - Times below are in {tz}. You work 24/7, weekends and nights included: never hold a message back for office hours or a weekday."""
 
 
+BOOKING_CLAUSE = f"and share the booking link {BOOKING_LINK}" if BOOKING_LINK else "(ask for two times that suit them)"
+# The default cadence SYSTEM describes, as steps for the Playbook tab. Keep in sync with "How you work" above.
+SEQUENCE = [
+    "Day 0: LinkedIn connection request (usually no note) and, if we have their email, an opening email: 50-90 words, "
+    "specific to their role or company, one idea, one soft ask, no links or attachments.",
+    "When they accept: a short, natural LinkedIn DM within a day.",
+    "No reply: follow up the next day on the other channel with a new angle (a proof point, an insight, a sharper question). Never both channels the same day.",
+    "After the third message: gaps widen to 2-3 days, still alternating channels.",
+    "Last: a short break-up note, then the prospect is marked completed.",
+    "Any reply: answer on their channel and stop the other one. Interested: propose a call and share the booking link. "
+    "Not interested: one gracious close. Stop or unsubscribe: never contacted again.",
+]
+
+
+def playbook(tid) -> dict:
+    """Read-only view of what every prospect agent is told (the live prompt rules, not a copy)."""
+    rules = SYSTEM.split("How you work (defaults):\n")[1].format(tz=TZ.key, booking=BOOKING_CLAUSE)
+    return {"instructions": _instructions(tid), "booking_url": _booking(tid), "sequence": SEQUENCE,
+            "rules": [" ".join(r.removeprefix("- ").split()) for r in rules.split("\n- ")],
+            "limits": {"per_day": CAPS, "min_gap_hours": MIN_GAP.total_seconds() / 3600, "max_unanswered": MAX_UNANSWERED},
+            "attachable": _attachable(tid),
+            "objectives": db.q("select objective, count(*) n from gtm.prospects where tenant_id=%s group by 1 order by 2 desc", (tid,))}
+
+
 def _booking(tid) -> str | None:
     return db.q("select booking_url u from gtm.tenants where id=%s", (tid,))[0]["u"]
 
@@ -317,7 +341,7 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
               f"RESEARCH: {json.dumps(p['research'], default=str)[:10000]}\n\nSTATE: {json.dumps(state, default=str)}\n\n"
               f"TIMELINE (oldest first):\n{ts_text}\n\nCOMPANY CONTEXT: {_company_context(p['tenant_id'])}")
     system = SYSTEM.format(sender=sender, company=company, tz=TZ.key,
-                           booking=f"and share the booking link {BOOKING_LINK}" if BOOKING_LINK else "(ask for two times that suit them)")
+                           booking=BOOKING_CLAUSE)
     resp = client.models.generate_content(model=MODEL, contents=prompt, config=types.GenerateContentConfig(
         system_instruction=system, response_mime_type="application/json", response_json_schema=schema))
     return json.loads(resp.text)

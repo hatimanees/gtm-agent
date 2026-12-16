@@ -122,6 +122,8 @@
   .tabs .btn{margin-left:auto}
   .pbody{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain}
   section{display:none;padding:20px 20px 32px;gap:18px;grid-template-columns:minmax(0,1fr)} section.on{display:grid}
+  .pb ul,.pb ol{margin:4px 0 0;padding-left:18px;display:grid;gap:4px;list-style:disc} .pb ol{list-style:decimal} .pb .card>p{margin:0} .pb dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 14px;margin:0}
+  .pb dt{color:var(--muted);font-size:12.5px} .pb dd{margin:0} .pb .fld{display:grid;gap:4px;margin-top:12px} .pb ol.seq li{padding-left:4px}
   .sec-h{display:flex;align-items:baseline;gap:10px;padding:4px 2px 0} .sec-h h2{font-size:15px;font-weight:600;letter-spacing:-.01em}
   .card{background:var(--bg);border-radius:14px;box-shadow:var(--soft);padding:14px 16px;min-width:0}
   .card h3{font-size:13.5px;font-weight:600;letter-spacing:-.005em}
@@ -219,12 +221,14 @@
 
 <aside class="panel">
   <div class="tabs" role="tablist">
-    <button class="tab" role="tab" data-tab="assets" aria-selected="true"></button>
+    <button class="tab" role="tab" data-tab="playbook" aria-selected="true"></button>
+    <button class="tab" role="tab" data-tab="assets" aria-selected="false"></button>
     <button class="tab" role="tab" data-tab="outreach" aria-selected="false"></button>
     <button class="btn ghost icon sm" id="wideBtn" title="Expand panel" aria-label="Expand panel"></button>
   </div>
   <div class="pbody">
-    <section id="assets" class="on">
+    <section id="playbook" class="pb on"></section>
+    <section id="assets">
       <div class="sec-h"><h2>Meeting booking link</h2></div>
       <div class="card"><div class="row"><input class="input" id="bookUrl" style="flex:1;min-width:200px" placeholder="https://cal.com/you/intro or your Calendly link" aria-label="Booking link"><button class="btn primary sm" id="bookSave">Save</button></div>
         <div class="msgline" id="bookMsg">Outreach shares it with prospects once they're interested, so they pick a slot themselves.</div></div>
@@ -301,9 +305,9 @@ const I = {
   list: svg('<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'),
 };
 $("intgBtn").querySelector("i").innerHTML = I.plug; $("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New strategy"; $("sendBtn").innerHTML = I.send; $("attachBtn").innerHTML = I.clip; $("wideBtn").innerHTML = I.expand;
-const TABS = {assets:[I.file,"Assets"], outreach:[I.users,"Outreach"]};
+const TABS = {playbook:[I.list,"Playbook"], assets:[I.file,"Assets"], outreach:[I.users,"Outreach"]};
 document.querySelectorAll("[role=tab]").forEach(b => b.innerHTML = TABS[b.dataset.tab][0] + TABS[b.dataset.tab][1] + (b.dataset.tab==="outreach" ? '<span id="flagBadge"></span>' : ""));
-let tid = localStorage.tid, tab = "assets", tenants = [];
+let tid = localStorage.tid, tab = "playbook", tenants = [];
 
 async function loadTenants(){
   tenants = await api("/api/tenants");
@@ -393,6 +397,7 @@ async function loadPanel(){
   if(!tid) return;
   if(tab==="assets"){ $("bookUrl").value = cur().booking_url || ""; }
   if(tab==="assets") renderAssets(await api(`/api/tenants/${tid}/data`));
+  if(tab==="playbook"){ const [d, pb] = await Promise.all([api(`/api/tenants/${tid}/data`), api(`/api/tenants/${tid}/playbook`)]); renderPlaybook(d, pb); }
   if(tab==="outreach"){ renderPause(); loadUnipile(); loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); }
 }
 async function refresh(){
@@ -559,6 +564,43 @@ function renderAssets(d){
   $("assetList").innerHTML = d.assets.map(a=>{ const ev=a.evaluation||{}; return `<div class="card"><div class="row"><span class="score">${a.score ?? "–"}</span><div style="min-width:0"><h3>${esc(a.filename)}</h3><span class="muted" style="font-size:12.5px">${esc(ev.asset_type)}</span></div></div>
     <p>${esc(ev.summary)}</p>
     <details><summary>Strengths, gaps, suggested edits, extracted proof</summary><pre class="json">${esc(JSON.stringify({strengths:ev.strengths,gaps:ev.gaps,suggested_edits:ev.suggested_edits,best_used_for:ev.best_used_for,extracted:a.extracted},null,2))}</pre></details></div>`}).join("") || empty("Nothing uploaded yet.");
+}
+
+// Playbook: read-only view of everything the outreach agent works from. Changes go through the chat.
+const human = k => String(k).replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
+const val = v => v==null || v==="" || (typeof v==="object" && !Object.keys(v).length) ? ""
+  : Array.isArray(v) ? `<ul>${v.map(x => `<li>${val(x)}</li>`).join("")}</ul>`
+  : typeof v==="object" ? `<dl>${Object.entries(v).map(([k,x]) => { const h = val(x); return h ? `<dt>${esc(human(k))}</dt><dd>${h}</dd>` : ""; }).join("")}</dl>`
+  : typeof v==="number" && v > 0 && v < 1 ? Math.round(v*100) + "%" : esc(v);
+const fld = (k, v) => { const h = val(v); return h ? `<div class="fld"><span class="label">${k}</span><div>${h}</div></div>` : ""; };
+function renderPlaybook(d, pb){
+  const live = r => r.status !== "archived", icps = d.icps.filter(live);
+  const persona = x => `<div class="fld"><b style="font-weight:600">${esc(x.name)}</b>${x.role?` <span class="pill">${esc(human(x.role))}</span>`:""}${fld("Titles", x.titles)}${fld("Pains", x.pains)}${fld("Goals", x.goals)}${fld("Objections", x.objections)}</div>`;
+  const L = pb.limits, paused = cur().outreach_paused;
+  $("playbook").innerHTML = `
+    <div class="card"><h3>What the outreach agent works from</h3><p class="muted" style="margin-top:4px;font-size:12.5px">Read-only. Each prospect is worked one by one: at every check-in the agent reads all of this, picks one next move and sets its next check-in. To change anything, tell the agent in chat.${paused ? " <b>Outreach is paused for this strategy.</b>" : ""}</p></div>
+    <div class="sec-h"><h2>Your standing instructions</h2><span class="muted" style="font-size:12.5px">these override the defaults below</span></div>
+    <div class="card">${pb.instructions ? `<p style="white-space:pre-wrap">${esc(pb.instructions)}</p>` : `<p class="muted">None. The default sequence below applies. Example: tell the chat "email only, follow up every 3 days".</p>`}
+      ${fld("Booking link", pb.booking_url ? `${pb.booking_url} (shared once a prospect is interested)` : "None set (add it in the Assets tab). The agent proposes times in plain words.")}
+      ${fld("Objectives in use", pb.objectives.map(o => `${o.objective} (${o.n} prospect${o.n>1?"s":""})`))}</div>
+    <div class="sec-h"><h2>Default sequence</h2><span class="muted" style="font-size:12.5px">adapted per person, not a fixed drip</span></div>
+    <div class="card"><ol class="seq">${pb.sequence.map(x => `<li>${esc(x)}</li>`).join("")}</ol>
+      <details style="margin-top:12px"><summary>Every rule it is given (${pb.rules.length})</summary><ul style="margin-top:8px">${pb.rules.map(x => `<li>${esc(x)}</li>`).join("")}</ul></details></div>
+    <div class="sec-h"><h2>Strategy</h2></div>
+    ${d.strategies.filter(live).map(x => `<div class="card"><div class="row"><h3>${esc(x.name)}</h3><span class="pill">${esc(x.status)}</span></div>
+      ${fld("Motion", x.motion)}${fld("Channels", x.channels)}${fld("Messaging pillars", x.messaging_pillars)}${fld("Funnel", x.funnel)}${fld("Targets", x.targets)}${fld("Constraints", x.constraints)}${fld("Details", x.details)}</div>`).join("")
+      || empty("No strategy yet. Ask the agent in chat to build the ICP and GTM strategy.")}
+    <div class="sec-h"><h2>Who we target</h2></div>
+    ${icps.map(i => `<div class="card"><div class="row"><h3>${esc(i.name)}</h3><span class="pill">${esc(i.status)}</span></div>
+      ${fld("Firmographics", i.firmographics)}${fld("Technographics", i.technographics)}${fld("Buying triggers", i.buying_triggers)}${fld("Not a fit", i.negative_icp)}${fld("Why", i.rationale)}
+      ${d.personas.filter(x => x.icp_id === i.id).map(persona).join("")}</div>`).join("") || empty("No ICP yet.")}
+    ${d.personas.some(x => !icps.find(i => i.id === x.icp_id)) ? `<div class="card"><h3>Other personas</h3>${d.personas.filter(x => !icps.find(i => i.id === x.icp_id)).map(persona).join("")}</div>` : ""}
+    <div class="sec-h"><h2>Hard limits</h2><span class="muted" style="font-size:12.5px">enforced in code, the agent can't override them</span></div>
+    <div class="card"><ul><li>Per day: ${L.per_day.linkedin_invite} connection requests, ${L.per_day.linkedin} LinkedIn messages, ${L.per_day.email} emails</li>
+      <li>At least ${L.min_gap_hours}h between two unanswered messages to the same person</li><li>At most ${L.max_unanswered} unanswered messages per person, then it stops</li>
+      <li>Do not contact is permanent</li></ul></div>
+    <div class="sec-h"><h2>Files it may attach</h2><span class="muted" style="font-size:12.5px">uploaded assets scoring 50+, never on a first touch</span></div>
+    ${pb.attachable.length ? `<div class="card"><ul>${pb.attachable.map(a => `<li><b style="font-weight:600">${esc(a.filename)}</b><div class="muted">${esc(a.summary)}</div></li>`).join("")}</ul></div>` : empty("None yet. Upload assets in the Assets tab.")}`;
 }
 
 const fmt = t => t ? new Date(t).toLocaleString([], {weekday:"short", day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"}) : "–";

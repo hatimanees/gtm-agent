@@ -202,6 +202,12 @@ def data(tid: str):
     return {t: db.select(t, limit=200) for t in DATA_TABLES}
 
 
+@app.get("/api/tenants/{tid}/playbook")
+def playbook(tid: str):
+    _tenant(tid)
+    return outreach.playbook(tid)
+
+
 @app.post("/api/tenants/{tid}/assets")
 async def upload(tid: str, file: UploadFile = File(...), request_id: str | None = Form(None)):
     _tenant(tid)
