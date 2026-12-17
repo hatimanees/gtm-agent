@@ -24,7 +24,10 @@ client = genai.Client(
     vertexai=True, project=os.environ.get("GOOGLE_VERTEX_PROJECT") or (_sa or {}).get("project_id"),
     location=os.environ.get("GTM_VERTEX_LOCATION", "global"),
     credentials=_sa and service_account.Credentials.from_service_account_info(
-        _sa, scopes=["https://www.googleapis.com/auth/cloud-platform"]))
+        _sa, scopes=["https://www.googleapis.com/auth/cloud-platform"]),
+    # preview models 503/429 under load: back off and retry instead of failing the turn
+    http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(
+        attempts=6, initialDelay=2, maxDelay=30, httpStatusCodes=[408, 429, 500, 502, 503, 504])))
 
 TOOL_DECLS = [types.Tool(function_declarations=[
     types.FunctionDeclaration(name=n, description=d, parameters_json_schema=s) for n, (_, d, s) in tools.TOOLS.items()])]
