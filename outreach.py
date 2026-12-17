@@ -228,9 +228,12 @@ How you work (defaults):
   Answer like a founder would: share the gist in a line or two from the company context, say you'll send it over shortly,
   and flag 'action' naming exactly what they asked for so a human can upload it in the Assets tab. Plan to send it at your
   next check-in once it shows up in attachable_assets.
-- If they ask you to email them (or a colleague) at an address, put it in new_email and send the email there in the same
+- If they ask you to email THEM at another address of their own, put it in new_email and send the email there in the same
   step (action email, new thread, short and referencing the conversation so far). Email needs an address: without one on
   file or in new_email, don't choose email.
+- If they refer you to SOMEONE ELSE (a colleague, the right person), fill referral_email/name/title: that person becomes a
+  separate prospect and gets their own outreach mentioning the referral. Here, just thank this person briefly on their channel.
+  Don't email the referred person from this prospect.
 - Use action none to wait (e.g. invite pending: check back in 2-3 days; still pending after ~7 days: continue on email only).
 - Never invent facts about the prospect, or about yourself and the company (reasons, policies, how you work, customers,
   numbers): if the company context doesn't say it, don't claim it. Flag 'action' whenever a human should step in; don't flag routine sends.
@@ -324,8 +327,12 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
               "properties": {
                   "reasoning": {"type": "string", "description": "2-4 sentences: where this prospect stands and why this move"},
                   "action": {"type": "string", "enum": can + ["none"]},
-                  "new_email": {"type": "string", "description": "only when they ask you to email a different address "
-                                "(theirs or a colleague's): that address. Future emails and reply tracking switch to it. Else empty."},
+                  "new_email": {"type": "string", "description": "only when they ask you to email THEM at a different address of "
+                                "their own: that address. Future emails and reply tracking switch to it. Else empty."},
+                  "referral_email": {"type": "string", "description": "only when they refer you to SOMEONE ELSE: that person's "
+                                     "email. They become a new prospect with their own outreach. Else empty."},
+                  "referral_name": {"type": "string", "description": "referred person's name, if given"},
+                  "referral_title": {"type": "string", "description": "referred person's role, if given"},
                   "subject": {"type": "string", "description": "subject for a NEW email thread (ignored when replying in an existing thread)"},
                   "text": {"type": "string", "description": "exact text to send, plain text. Empty for a connection request without a note."},
                   "status": {"type": "string", "enum": ["active", "engaged", "meeting", "not_interested", "do_not_contact", "completed"]},
@@ -410,6 +417,24 @@ def _notify(p, level, reason):
             db.current_tenant.reset(tok)
 
 
+def _refer(p, d):
+    """Referred person -> new prospect in this strategy, same objective, with the referral as context."""
+    to = (d.get("referral_email") or "").strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", to) or to == (p["email"] or "").lower():
+        return
+    who = f"{p['name'] or p['email']}" + (f" ({p['title']}, {p['company']})" if p["title"] else f" ({p['company']})" if p["company"] else "")
+    new = db.q("insert into gtm.prospects (tenant_id, name, company, title, email, data, objective) values (%s,%s,%s,%s,%s,%s,%s) "
+               "on conflict do nothing returning *",
+               (p["tenant_id"], d.get("referral_name") or None, p["company"], d.get("referral_title") or None, to,
+                Jsonb({"referred_by": who, "referred_by_prospect": str(p["id"])}), p["objective"]))
+    if not new:
+        _touch(p, "event", "event", f"Referred us to {to}, who is already a prospect here")
+        return
+    _touch(new[0], "event", "event", f"Referred by {who}, who asked us to reach out to you. Their conversation with us so far:\n"
+                                    + _timeline(p)[0][-3000:])
+    _touch(p, "event", "event", f"Referred us to {d.get('referral_name') or to} <{to}>: added as a new prospect")
+
+
 def step(pid, reason: str):
     if not db.q("update gtm.prospects set locked_until = now() + interval '5 minutes' where id=%s "
                 "and (locked_until is null or locked_until < now()) returning id", (pid,)):
@@ -440,6 +465,7 @@ def step(pid, reason: str):
             else:
                 _set(pid, email=new, last_email_id=None, email_subject=None)
                 _touch(p, "event", "event", f"Email switched to {new} at their request (was {p['email'] or 'none'})")
+        _refer(p, d)
         if d["action"] not in can or (d["action"] == "email" and not _get(pid)["email"]):
             d["action"] = "none"
         if d["action"] != "none":
