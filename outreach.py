@@ -228,6 +228,9 @@ How you work (defaults):
   Answer like a founder would: share the gist in a line or two from the company context, say you'll send it over shortly,
   and flag 'action' naming exactly what they asked for so a human can upload it in the Assets tab. Plan to send it at your
   next check-in once it shows up in attachable_assets.
+- If they ask you to email them (or a colleague) at an address, put it in new_email and send the email there in the same
+  step (action email, new thread, short and referencing the conversation so far). Email needs an address: without one on
+  file or in new_email, don't choose email.
 - Use action none to wait (e.g. invite pending: check back in 2-3 days; still pending after ~7 days: continue on email only).
 - Never invent facts about the prospect, or about yourself and the company (reasons, policies, how you work, customers,
   numbers): if the company context doesn't say it, don't claim it. Flag 'action' whenever a human should step in; don't flag routine sends.
@@ -304,7 +307,7 @@ def _allowed(p, ts) -> tuple[list[str], list[str]]:
     can = []
     for action, ok in [("linkedin_invite", p["li_id"] and p["li_state"] == "not_connected"),
                        ("linkedin", p["li_id"] and p["li_state"] == "connected"),
-                       ("email", bool(p["email"]))]:
+                       ("email", True)]:  # no address yet is fine if they give one now (new_email)
         if ok and used.get(action, 0) < CAPS[action]:
             can.append(action)
         elif ok:
@@ -321,6 +324,8 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
               "properties": {
                   "reasoning": {"type": "string", "description": "2-4 sentences: where this prospect stands and why this move"},
                   "action": {"type": "string", "enum": can + ["none"]},
+                  "new_email": {"type": "string", "description": "only when they ask you to email a different address "
+                                "(theirs or a colleague's): that address. Future emails and reply tracking switch to it. Else empty."},
                   "subject": {"type": "string", "description": "subject for a NEW email thread (ignored when replying in an existing thread)"},
                   "text": {"type": "string", "description": "exact text to send, plain text. Empty for a connection request without a note."},
                   "status": {"type": "string", "enum": ["active", "engaged", "meeting", "not_interested", "do_not_contact", "completed"]},
@@ -427,7 +432,15 @@ def step(pid, reason: str):
         d = _decide(p, reason, ts_text, can, notes)
         if _get(pid)["reply_pending_at"] != p["reply_pending_at"]:
             return  # they wrote again while we were thinking; the queued wake-up answers everything together
-        if d["action"] not in can:
+        new = (d.get("new_email") or "").strip().lower()
+        if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", new) and new != (p["email"] or "").lower():
+            if db.q("select 1 from gtm.prospects where tenant_id=%s and lower(email)=%s", (p["tenant_id"], new)):
+                d.update(action="none", flag_level="action",
+                         flag_reason=f"They asked us to email {new}, but that address is already another prospect here. Handle by hand.")
+            else:
+                _set(pid, email=new, last_email_id=None, email_subject=None)
+                _touch(p, "event", "event", f"Email switched to {new} at their request (was {p['email'] or 'none'})")
+        if d["action"] not in can or (d["action"] == "email" and not _get(pid)["email"]):
             d["action"] = "none"
         if d["action"] != "none":
             _execute(_get(pid), d)
