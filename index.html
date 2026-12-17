@@ -596,7 +596,7 @@ function renderPlaybook(d, pb){
       ${fld("Firmographics", i.firmographics)}${fld("Technographics", i.technographics)}${fld("Buying triggers", i.buying_triggers)}${fld("Not a fit", i.negative_icp)}${fld("Why", i.rationale)}
       ${d.personas.filter(x => x.icp_id === i.id).map(persona).join("")}</div>`).join("") || empty("No ICP yet.")}
     ${d.personas.some(x => !icps.find(i => i.id === x.icp_id)) ? `<div class="card"><h3>Other personas</h3>${d.personas.filter(x => !icps.find(i => i.id === x.icp_id)).map(persona).join("")}</div>` : ""}
-    <div class="sec-h"><h2>Hard limits</h2><span class="muted" style="font-size:12.5px">enforced in code, the agent can't override them</span></div>
+    <div class="sec-h"><h2>Hard limits</h2><span class="muted" style="font-size:12.5px">enforced in code; ask the agent in chat to change them</span></div>
     <div class="card"><ul><li>Per day: ${L.per_day.linkedin_invite} connection requests, ${L.per_day.linkedin} LinkedIn messages, ${L.per_day.email} emails</li>
       <li>At least ${L.min_gap_hours}h between two unanswered messages to the same person</li><li>At most ${L.max_unanswered} unanswered messages per person, then it stops</li>
       <li>Do not contact is permanent</li></ul></div>

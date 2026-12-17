@@ -126,6 +126,32 @@ def update(table: str, id: str, values: dict) -> list[dict]:
     return q(query, [*vals.values(), id, current_tenant.get()])
 
 
+def edit_text(table: str, id: str, column: str, old_text: str, new_text: str) -> dict:
+    """Replace one exact snippet inside a text or JSON column of one row, leaving the rest untouched."""
+    _validate(_columns(), table, [column])
+    rows = q(sql.SQL("select {} v from {} where id = %s and tenant_id = %s").format(sql.Identifier(column), _t(table)),
+             [id, current_tenant.get()])
+    if not rows:
+        raise ValueError(f"no {table} row with id {id}")
+    hits = 0
+
+    def walk(x):
+        nonlocal hits
+        if isinstance(x, str):
+            hits += x.count(old_text)
+            return x.replace(old_text, new_text)
+        if isinstance(x, list):
+            return [walk(i) for i in x]
+        if isinstance(x, dict):
+            return {k: walk(i) for k, i in x.items()}
+        return x
+    new = walk(rows[0]["v"]) if old_text else None
+    if hits != 1:
+        raise ValueError(f"old_text found {hits} times in {table}.{column}; copy it exactly from db_select and include enough words to make it unique")
+    update(table, id, {column: new})
+    return {"edited": f"{table}.{column}", "id": id}
+
+
 def delete(table: str, id: str) -> list[dict]:
     _validate(_columns(), table, [])
     _not_engine_owned(table)

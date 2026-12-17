@@ -184,6 +184,7 @@ create table if not exists gtm.sessions (
 alter table gtm.tenants add column if not exists owner_id uuid references gtm.users on delete cascade;
 alter table gtm.tenants add column if not exists outreach_paused boolean not null default false;
 alter table gtm.tenants add column if not exists booking_url text;
+alter table gtm.tenants add column if not exists outreach_limits jsonb;  -- per-strategy overrides of the hard limits
 -- Admins signed up with the access code (APP_PASSWORD): only their companies may use the shared Unipile key.
 alter table gtm.users add column if not exists is_admin boolean not null default false;
 

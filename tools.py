@@ -65,6 +65,16 @@ def set_outreach_instructions(instructions: str):
     return outreach.set_outreach_instructions(db.current_tenant.get(), instructions)
 
 
+def edit_outreach_instructions(old_text: str, new_text: str):
+    import outreach
+    return outreach.edit_outreach_instructions(db.current_tenant.get(), old_text, new_text)
+
+
+def set_outreach_limits(**kw):
+    import outreach
+    return outreach.set_outreach_limits(db.current_tenant.get(), **kw)
+
+
 def add_dashboard_card(title: str, sql: str, explanation: str):
     t = db.current_tenant.get()
     value = db.card_value(t, sql)  # test-run first: a card that errors is never saved
@@ -90,9 +100,16 @@ TOOLS = {
                   {"type": "object", "properties": {"table": {"type": "string"},
                                                     "rows": {"type": "array", "items": OBJ}},
                    "required": ["table", "rows"]}),
-    "db_update": (db.update, "Update columns of one row (by id) of the current tenant.",
+    "db_update": (db.update, "Update columns of one row (by id) of the current tenant. To change PART of an existing long text or "
+                             "JSON field (strategy, ICP, persona, knowledge...), use edit_text instead of rewriting the whole value.",
                   {"type": "object", "properties": {"table": {"type": "string"}, "id": {"type": "string"},
                                                     "values": OBJ}, "required": ["table", "id", "values"]}),
+    "edit_text": (db.edit_text, "Edit in place: replace one exact snippet (old_text, copied from db_select) with new_text inside a "
+                                "text or JSON column of one row. Everything else in that field stays as is. Prefer this over db_update "
+                                "for any change to existing content.",
+                  {"type": "object", "properties": {"table": {"type": "string"}, "id": {"type": "string"}, "column": {"type": "string"},
+                                                    "old_text": {"type": "string"}, "new_text": {"type": "string"}},
+                   "required": ["table", "id", "column", "old_text", "new_text"]}),
     "db_delete": (db.delete, "Delete one row (by id) of the current tenant.",
                   {"type": "object", "properties": {"table": {"type": "string"}, "id": {"type": "string"}},
                    "required": ["table", "id"]}),
@@ -111,9 +128,24 @@ TOOLS = {
                                      "next check-in, flag, sent/reply counts and last touch.", {"type": "object", "properties": {}}),
     "set_outreach_instructions": (set_outreach_instructions,
         "Replace the company-wide standing instructions (cadence, tone, channels, offer, do/don't) that every prospect agent obeys, "
-        "for current and future prospects. Pass the FULL text, merging in what is already there. Wakes all live prospects so they "
+        "for current and future prospects. Pass the FULL text. Only for writing them from scratch: to change, add or remove part "
+        "of existing instructions use edit_outreach_instructions. Wakes all live prospects so they "
         "re-plan, and possibly send, under the new instructions right away.",
         {"type": "object", "properties": {"instructions": {"type": "string"}}, "required": ["instructions"]}),
+    "edit_outreach_instructions": (edit_outreach_instructions,
+        "Edit the standing instructions in place: replace old_text (copied exactly from list_outreach) with new_text; the rest stays. "
+        "Empty old_text appends new_text; empty new_text deletes old_text. Wakes all live prospects to re-plan under the result.",
+        {"type": "object", "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["old_text", "new_text"]}),
+    "set_outreach_limits": (set_outreach_limits,
+        "Change this strategy's hard outreach limits, ONLY when the user asks. Pass just the ones to change. Bounds: linkedin_invite "
+        "1-50/day, linkedin 1-150/day, email 1-500/day, min_gap_hours 0.5-168, max_unanswered 1-15. Daily caps count across all of "
+        "this user's strategies. Returns the limits now in force. Warn the user that high LinkedIn volumes risk account restrictions.",
+        {"type": "object", "properties": {
+            "linkedin_invite": {"type": "integer", "description": "connection requests per day"},
+            "linkedin": {"type": "integer", "description": "LinkedIn messages per day"},
+            "email": {"type": "integer", "description": "emails per day"},
+            "min_gap_hours": {"type": "number", "description": "min hours between two unanswered messages to one person"},
+            "max_unanswered": {"type": "integer", "description": "max unanswered messages per person before stopping"}}}),
     "update_outreach": (update_outreach,
         "Change specific live prospects. `instruction` tells that prospect's agent what to do or change (e.g. 'follow up today on LinkedIn, "
         "mention the pilot'); it wakes now, writes the message itself and may send a REAL message. Returns the resulting state.",

@@ -24,6 +24,8 @@ REPLY_DELAY = (60, 180)                  # seconds before answering; the 5-min t
 CAPS = {"linkedin_invite": 20, "linkedin": 40, "email": 40}  # per day, per sender account
 MIN_GAP = dt.timedelta(hours=2)          # never two unanswered sends to one person closer than this
 MAX_UNANSWERED = 7                       # hard stop on outbound touches without a reply
+# the user can change these per strategy (via chat), within these bounds
+LIMIT_BOUNDS = {"linkedin_invite": (1, 50), "linkedin": (1, 150), "email": (1, 500), "min_gap_hours": (0.5, 168), "max_unanswered": (1, 15)}
 SYNC_EVERY = dt.timedelta(hours=1)       # backstop poll; webhooks (registered in Unipile dashboard) are the fast path
 ACTIVE = ("new", "active", "engaged")
 TERMINAL = ("meeting", "not_interested", "do_not_contact", "completed", "error")
@@ -259,9 +261,29 @@ def playbook(tid) -> dict:
     rules = SYSTEM.split("How you work (defaults):\n")[1].format(tz=TZ.key, booking=BOOKING_CLAUSE)
     return {"instructions": _instructions(tid), "booking_url": _booking(tid), "sequence": SEQUENCE,
             "rules": [" ".join(r.removeprefix("- ").split()) for r in rules.split("\n- ")],
-            "limits": {"per_day": CAPS, "min_gap_hours": MIN_GAP.total_seconds() / 3600, "max_unanswered": MAX_UNANSWERED},
+            "limits": limits(tid),
             "attachable": _attachable(tid),
             "objectives": db.q("select objective, count(*) n from gtm.prospects where tenant_id=%s group by 1 order by 2 desc", (tid,))}
+
+
+def limits(tid) -> dict:
+    o = db.q("select outreach_limits l from gtm.tenants where id=%s", (tid,))[0]["l"] or {}
+    return {"per_day": {k: o.get(k, v) for k, v in CAPS.items()},
+            "min_gap_hours": o.get("min_gap_hours", MIN_GAP.total_seconds() / 3600),
+            "max_unanswered": o.get("max_unanswered", MAX_UNANSWERED)}
+
+
+def set_outreach_limits(tid, **kw) -> dict:
+    cur = db.q("select outreach_limits l from gtm.tenants where id=%s", (tid,))[0]["l"] or {}
+    for k, v in kw.items():
+        if v is None:
+            continue
+        lo, hi = LIMIT_BOUNDS[k]
+        if not lo <= float(v) <= hi:
+            raise ValueError(f"{k} must be between {lo} and {hi}; nothing was changed")
+        cur[k] = float(v) if k == "min_gap_hours" else int(v)
+    db.q("update gtm.tenants set outreach_limits=%s where id=%s", (Jsonb(cur), tid))
+    return limits(tid)
 
 
 def _booking(tid) -> str | None:
@@ -300,18 +322,19 @@ def _allowed(p, ts) -> tuple[list[str], list[str]]:
         "select channel, count(*) n from gtm.touches where direction='out' and created_at >= %s and tenant_id in "
         "(select t.id from gtm.tenants t, gtm.tenants me where me.id=%s and (t.id = me.id or t.owner_id = me.owner_id)) "
         "group by channel", (today, p["tenant_id"]))}  # ponytail: caps per user; per sending account if users share accounts across keys
+    L = limits(p["tenant_id"])
     last_in = max((t["created_at"] for t in ts if t["direction"] == "in"), default=None)
     outs = [t for t in ts if t["direction"] == "out" and (last_in is None or t["created_at"] > last_in)]
     notes = []
-    if len(outs) >= MAX_UNANSWERED:
+    if len(outs) >= L["max_unanswered"]:
         return [], [f"{len(outs)} unanswered touches: no more sends; wrap up (completed + flag done)"]
-    if outs and _now() - outs[-1]["created_at"] < MIN_GAP:
-        return [], ["you sent something under 2h ago with no reply since; wait"]
+    if outs and _now() - outs[-1]["created_at"] < dt.timedelta(hours=L["min_gap_hours"]):
+        return [], [f"you sent something under {L['min_gap_hours']:g}h ago with no reply since; wait"]
     can = []
     for action, ok in [("linkedin_invite", p["li_id"] and p["li_state"] == "not_connected"),
                        ("linkedin", p["li_id"] and p["li_state"] == "connected"),
                        ("email", True)]:  # no address yet is fine if they give one now (new_email)
-        if ok and used.get(action, 0) < CAPS[action]:
+        if ok and used.get(action, 0) < L["per_day"][action]:
             can.append(action)
         elif ok:
             notes.append(f"{action} daily cap reached; available again tomorrow")
@@ -505,7 +528,7 @@ def list_outreach(tid, ids=None) -> dict:
     for r in rows:
         if r["next_action_at"]:
             r["next_action_at"] = f"{r['next_action_at'].astimezone(TZ):%a %d %b %H:%M} {TZ.key}"
-    return {"standing_instructions": _instructions(tid), "prospects": rows}
+    return {"standing_instructions": _instructions(tid), "limits": limits(tid), "prospects": rows}
 
 
 def _wake(tid, ids, reason) -> dict:
@@ -532,6 +555,17 @@ def set_outreach_instructions(tid, instructions: str) -> dict:
     db.q("update gtm.tenants set outreach_instructions=%s where id=%s", (instructions.strip() or None, tid))
     ids = [r["id"] for r in db.q("select id from gtm.prospects where tenant_id=%s and not paused and status = any(%s)", (tid, list(ACTIVE)))]
     return _wake(tid, ids, "your manager changed the standing instructions: re-plan this prospect under them")
+
+
+def edit_outreach_instructions(tid, old_text: str, new_text: str) -> dict:
+    """Change part of the standing instructions in place; empty old_text appends new_text."""
+    cur = _instructions(tid) or ""
+    if not old_text:
+        return set_outreach_instructions(tid, f"{cur}\n{new_text}".strip())
+    n = cur.count(old_text)
+    if n != 1:
+        raise ValueError(f"old_text found {n} times in the instructions; copy it exactly (list_outreach shows them) and make it unique")
+    return set_outreach_instructions(tid, cur.replace(old_text, new_text))
 
 
 def update_outreach(tid, prospect_ids: list[str], instruction: str | None = None, objective: str | None = None,
