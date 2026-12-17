@@ -5,6 +5,7 @@ import os
 from zoneinfo import ZoneInfo
 
 from google import genai
+from google.oauth2 import service_account
 from google.genai import types
 
 import db
@@ -17,12 +18,13 @@ MAX_STEPS = 40
 STOP: set[str] = set()
 HISTORY_TURNS = 20
 
-# Hosted: GEMINI_API_KEY (no service-account file needed). Local: Vertex with ADC as before.
-client = (genai.Client(vertexai=False, api_key=os.environ["GEMINI_API_KEY"],
-                       http_options=types.HttpOptions(api_version="v1beta"))  # preview models live on v1beta
-          if os.environ.get("GEMINI_API_KEY") else
-          genai.Client(vertexai=True, project=os.environ["GOOGLE_VERTEX_PROJECT"],
-                       location=os.environ.get("GTM_VERTEX_LOCATION", "global")))
+# Vertex AI only. Hosted: GOOGLE_VERTEX_CREDENTIALS = the service-account JSON itself. Local: ADC.
+_sa = json.loads(os.environ["GOOGLE_VERTEX_CREDENTIALS"]) if os.environ.get("GOOGLE_VERTEX_CREDENTIALS") else None
+client = genai.Client(
+    vertexai=True, project=os.environ.get("GOOGLE_VERTEX_PROJECT") or (_sa or {}).get("project_id"),
+    location=os.environ.get("GTM_VERTEX_LOCATION", "global"),
+    credentials=_sa and service_account.Credentials.from_service_account_info(
+        _sa, scopes=["https://www.googleapis.com/auth/cloud-platform"]))
 
 TOOL_DECLS = [types.Tool(function_declarations=[
     types.FunctionDeclaration(name=n, description=d, parameters_json_schema=s) for n, (_, d, s) in tools.TOOLS.items()])]
