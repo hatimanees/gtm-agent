@@ -114,27 +114,30 @@ def run(tenant_id: str, user_text: str) -> dict:
 
     trace, reply = [], ""
     STOP.discard(tenant_id)
-    for _ in range(MAX_STEPS):
-        if tenant_id in STOP:  # the user hit Stop; finished tool calls stay done
-            STOP.discard(tenant_id)
-            reply = "(stopped by you" + (f" after {len(trace)} tool call(s)" if trace else "") + "; say 'continue' to resume)"
-            break
-        resp = client.models.generate_content(model=MODEL, contents=contents, config=config)
-        cand = resp.candidates[0]
-        contents.append(cand.content)  # keep as-is: preserves Gemini thought signatures
-        calls = resp.function_calls or []
-        if not calls:
-            reply = resp.text or ""
-            break
-        parts = []
-        for fc in calls:
-            args = dict(fc.args or {})
-            out = tools.call(fc.name, args)
-            trace.append({"tool": fc.name, "args": args, "result": out[:500]})
-            parts.append(types.Part.from_function_response(name=fc.name, response={"result": out}))
-        contents.append(types.Content(role="user", parts=parts))
-    else:
-        reply = "(stopped after max steps; say 'continue' to resume)"
+    try:
+        for _ in range(MAX_STEPS):
+            if tenant_id in STOP:  # the user hit Stop; finished tool calls stay done
+                STOP.discard(tenant_id)
+                reply = "(stopped by you" + (f" after {len(trace)} tool call(s)" if trace else "") + "; say 'continue' to resume)"
+                break
+            resp = client.models.generate_content(model=MODEL, contents=contents, config=config)
+            cand = resp.candidates[0]
+            contents.append(cand.content)  # keep as-is: preserves Gemini thought signatures
+            calls = resp.function_calls or []
+            if not calls:
+                reply = resp.text or ""
+                break
+            parts = []
+            for fc in calls:
+                args = dict(fc.args or {})
+                out = tools.call(fc.name, args)
+                trace.append({"tool": fc.name, "args": args, "result": out[:500]})
+                parts.append(types.Part.from_function_response(name=fc.name, response={"result": out}))
+            contents.append(types.Content(role="user", parts=parts))
+        else:
+            reply = "(stopped after max steps; say 'continue' to resume)"
+    except Exception as e:  # surface the real cause in chat instead of a blank 500
+        reply = f"Error: {type(e).__name__}: {str(e)[:500]}"
 
     db.q("insert into gtm.chat_messages (tenant_id, role, content, tools) values (%s,'assistant',%s,%s)",
          (tenant_id, reply, json.dumps(trace, default=str)))

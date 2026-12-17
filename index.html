@@ -286,7 +286,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const api = async (path, opts={}) => { const r = await fetch(path, opts); if(r.status===401 && !path.startsWith("/api/auth/")){ signedOut(); throw new Error("Signed out"); } if(!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.statusText); return r.json(); };
+const api = async (path, opts={}) => { const r = await fetch(path, opts); if(r.status===401 && !path.startsWith("/api/auth/")){ signedOut(); throw new Error("Signed out"); } if(!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || `${r.status} ${r.statusText}`.trim()); return r.json(); };
 const json = (p, body, method="POST") => api(p, {method, headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const svg = d => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
