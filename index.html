@@ -246,7 +246,8 @@
         <div class="row" style="margin-top:12px">
           <input type="file" id="sheet" accept=".csv,.xlsx,.xlsm" aria-label="Prospect sheet">
           <input class="input" id="objective" style="flex:1;min-width:220px" aria-label="Objective" value="Book a 15-minute intro call">
-          <button class="btn primary" id="sheetUpload">Upload &amp; start</button>
+          <button class="btn" id="sheetUpload">Upload</button>
+          <button class="btn primary" id="sheetStart">Start outreach</button>
         </div>
         <div id="importResult" class="msgline"></div>
       </div>
@@ -611,7 +612,14 @@ $("sheetUpload").onclick = async e => {
   const fd = new FormData(); fd.append("file", f); fd.append("objective", $("objective").value);
   e.target.disabled = true;
   try { const r = await api(`/api/tenants/${tid}/prospects`, {method:"POST", body:fd});
-        $("importResult").textContent = `Added ${r.added}, ${r.duplicates} already there` + (r.skipped.length ? `, skipped: ${r.skipped.join("; ")}` : "") + ". The agent is starting on them now.";
+        $("importResult").textContent = `Added ${r.added}, ${r.duplicates} already there` + (r.skipped.length ? `, skipped: ${r.skipped.join("; ")}` : "") + ". They're on hold; press Start outreach when ready.";
+  } catch(err){ $("importResult").textContent = "Error: " + err.message; }
+  e.target.disabled = false; loadPanel();
+};
+$("sheetStart").onclick = async e => {
+  if(!tid) return; e.target.disabled = true;
+  try { const r = await json(`/api/tenants/${tid}/prospects/start`, {});
+        $("importResult").textContent = r.started ? `Started outreach to ${r.started} new prospect${r.started>1?"s":""}.` : "No uploaded prospects waiting to start.";
   } catch(err){ $("importResult").textContent = "Error: " + err.message; }
   e.target.disabled = false; loadPanel();
 };

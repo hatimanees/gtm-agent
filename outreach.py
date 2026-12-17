@@ -113,8 +113,8 @@ def import_prospects(tenant_id: str, filename: str, data: bytes, objective: str)
         if not (r["email"] or r["linkedin_url"]):
             skipped.append(f"row {i}: no valid email or LinkedIn /in/ URL")
             continue
-        ins = db.q("insert into gtm.prospects (tenant_id, name, company, title, email, linkedin_url, data, objective) "
-                   "values (%s,%s,%s,%s,%s,%s,%s,%s) on conflict do nothing returning id",
+        ins = db.q("insert into gtm.prospects (tenant_id, name, company, title, email, linkedin_url, data, objective, paused) "
+                   "values (%s,%s,%s,%s,%s,%s,%s,%s,true) on conflict do nothing returning id",  # held until Start
                    (tenant_id, r["name"], r["company"], r["title"], r["email"], r["linkedin_url"], Jsonb(r["data"]),
                     r["objective"] or objective))
         added, dupes = added + bool(ins), dupes + (not ins)

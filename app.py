@@ -345,7 +345,7 @@ def set_unipile(tid: str, body: UnipileSettings):
 
 
 @app.post("/api/tenants/{tid}/prospects")
-async def upload_prospects(tid: str, bg: BackgroundTasks, file: UploadFile = File(...), objective: str = Form(...)):
+async def upload_prospects(tid: str, file: UploadFile = File(...), objective: str = Form(...)):
     _tenant(tid)
     data = await file.read()
     if len(data) > 5 * 1024 * 1024:
@@ -354,8 +354,18 @@ async def upload_prospects(tid: str, bg: BackgroundTasks, file: UploadFile = Fil
         res = outreach.import_prospects(tid, file.filename or "upload.csv", data, objective.strip())
     except Exception as e:
         raise HTTPException(400, f"could not read sheet: {e}")
-    bg.add_task(outreach.tick)  # start working the new prospects right away
-    return res
+    return res  # added paused; POST .../prospects/start releases them
+
+
+@app.post("/api/tenants/{tid}/prospects/start")
+def start_prospects(tid: str, bg: BackgroundTasks):
+    _tenant(tid)
+    n = db.q("""update gtm.prospects p set paused = false, next_action_at = now()
+                where tenant_id=%s and paused and status='new'
+                  and not exists (select 1 from gtm.touches t where t.prospect_id=p.id and t.direction='out')
+                returning id""", (tid,))
+    bg.add_task(outreach.tick)
+    return {"started": len(n)}
 
 
 @app.get("/api/tenants/{tid}/prospects")
