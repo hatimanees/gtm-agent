@@ -1,4 +1,5 @@
 """User-uploaded GTM assets: store in Supabase Storage, evaluate with Gemini multimodal, save to gtm.assets."""
+import io
 import json
 import uuid
 from pathlib import Path
@@ -10,6 +11,42 @@ from agent import MODEL, client
 
 MAX_BYTES = 20 * 1024 * 1024  # Gemini inline-data limit
 SUPPORTED = ("application/pdf", "image/", "text/", "video/", "audio/")
+PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+GEMINI_IMAGES = ("image/png", "image/jpeg", "image/webp", "image/heic", "image/heif")
+MAX_SLIDE_IMAGES = 40
+
+
+def _pptx_parts(data: bytes) -> list:
+    """Gemini can't read .pptx directly: give it each slide's text, tables and notes, followed by that slide's images."""
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    parts, n_img = [], 0
+
+    def shapes(group):
+        for sh in group:
+            yield from shapes(sh.shapes) if sh.shape_type == MSO_SHAPE_TYPE.GROUP else [sh]
+    for i, slide in enumerate(Presentation(io.BytesIO(data)).slides, 1):
+        lines, imgs = [], []
+        for sh in shapes(slide.shapes):
+            if sh.has_text_frame and sh.text_frame.text.strip():
+                lines.append(sh.text_frame.text.strip())
+            if getattr(sh, "has_table", False):
+                lines += [" | ".join(c.text.strip() for c in r.cells) for r in sh.table.rows]
+            if sh.shape_type == MSO_SHAPE_TYPE.PICTURE and n_img < MAX_SLIDE_IMAGES:
+                try:
+                    if sh.image.content_type in GEMINI_IMAGES:
+                        imgs.append(types.Part.from_bytes(data=sh.image.blob, mime_type=sh.image.content_type))
+                        n_img += 1
+                except Exception:
+                    pass  # linked/unreadable picture: the slide text still counts
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame.text.strip():
+            lines.append("Speaker notes: " + slide.notes_slide.notes_text_frame.text.strip())
+        parts.append(f"--- Slide {i} ---\n" + ("\n".join(lines) or "(no text)")
+                     + (f"\n[{len(imgs)} image(s) from this slide follow]" if imgs else ""))
+        parts += imgs
+    if not parts:
+        raise ValueError("that presentation has no slides")
+    return parts
 
 EVAL_SCHEMA = {
     "type": "object",
@@ -50,17 +87,23 @@ def _context(tenant_id: str, request_id: str | None) -> str:
 def evaluate_and_store(tenant_id: str, filename: str, mime: str, data: bytes, request_id: str | None) -> dict:
     if len(data) > MAX_BYTES:
         raise ValueError("file too large (max 20 MB)")
-    if not mime.startswith(SUPPORTED):
-        raise ValueError(f"unsupported type {mime}; export as PDF or image (e.g. pptx/docx -> PDF)")
+    if filename.lower().endswith(".pptx"):
+        mime = PPTX  # browsers often send octet-stream; the stored type is what attachments go out with
+    elif filename.lower().endswith(".ppt"):
+        raise ValueError("old .ppt isn't supported; save it as .pptx (or PDF) and upload again")
+    elif not mime.startswith(SUPPORTED):
+        raise ValueError(f"unsupported type {mime}; upload PDF, PPTX, image, video, audio or text (e.g. docx -> PDF)")
 
     path = f"{tenant_id}/{uuid.uuid4().hex}-{Path(filename).name}"  # .name strips any ../ in user filenames
 
     prompt = ("You evaluate a sales/marketing asset a company uploaded for its outbound GTM campaigns. "
               "Judge it against the company, ICP, personas and messaging below (and the requested asset, if any). "
-              "Be specific and critical. Extract only claims, metrics, customers and quotes actually present in the file.\n\n"
+              "Be specific and critical. Extract only claims, metrics, customers and quotes actually present in the file. "
+              + ("It is a slide deck, given slide by slide (text, tables, speaker notes, then that slide's images); judge the "
+                 "story and flow across slides as well as each slide. " if mime == PPTX else "") + "\n\n"
               f"GTM context: {_context(tenant_id, request_id)}")
     resp = client.models.generate_content(
-        model=MODEL, contents=[types.Part.from_bytes(data=data, mime_type=mime), prompt],
+        model=MODEL, contents=[*(_pptx_parts(data) if mime == PPTX else [types.Part.from_bytes(data=data, mime_type=mime)]), prompt],
         config=types.GenerateContentConfig(response_mime_type="application/json", response_json_schema=EVAL_SCHEMA))
     ev = json.loads(resp.text)
 

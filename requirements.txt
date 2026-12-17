@@ -8,3 +8,4 @@ google-genai==2.7.0
 openpyxl
 tzdata
 cryptography
+python-pptx
