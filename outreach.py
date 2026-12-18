@@ -132,8 +132,54 @@ def _trim_profile(prof: dict) -> dict:
     return clean(prof)  # size is capped where it enters the prompt
 
 
+NEWS_WINDOW = dt.timedelta(days=180)
+
+IDENTIFY = """You check who a sales prospect is before anyone writes to them. Profile search results are noisy: other people
+with the same name, stale profiles. Use the whole context (name, company, email and its domain, listed title, any extra
+data, today's date).
+- person: the candidate profile that is this person (name fits AND company or email domain fits), else null.
+  current_title/current_company: their role NOW. A role marked current can still be stale: a headline or about text saying
+  they left, or a newer role elsewhere, wins. Not sure: null. Never guess a title from seniority, bio or skills.
+  at_listed_company: yes / no (evidence they moved on) / unknown.
+- company: the listed company as best you can pin it down: its full name, its website domain (the email domain only if
+  it is the company's own, not a personal mailbox provider; else from the profile; else null), and its city/country if known.
+  news_query: a short web search query that finds news about THIS company and not look-alikes (name plus the domain or
+  location that disambiguates).
+- evidence: one line on how you decided."""
+
+IDENTIFY_SCHEMA = {"type": "object", "properties": {
+    "person": {"type": ["object", "null"], "properties": {
+        "candidate": {"type": "integer"}, "current_title": {"type": ["string", "null"]},
+        "current_company": {"type": ["string", "null"]}, "at_listed_company": {"type": "string", "enum": ["yes", "no", "unknown"]}},
+        "required": ["candidate", "current_title", "current_company", "at_listed_company"]},
+    "company": {"type": "object", "properties": {
+        "name": {"type": "string"}, "domain": {"type": ["string", "null"]}, "location": {"type": ["string", "null"]},
+        "news_query": {"type": "string"}}, "required": ["name", "domain", "location", "news_query"]},
+    "evidence": {"type": "string"}}, "required": ["person", "company", "evidence"]}
+
+NEWS = """You pick news about one company for a salesperson to mention in outreach. Search results are noisy: similarly named
+companies, passing mentions, old stories. Keep only items about THIS company (use its name, domain, location and the
+prospect context) that were published within the window. One item per event: the same story from several outlets counts
+once (keep the most informative). At most 4, newest first. Each: the candidate index and a one-line factual summary in
+English with the date. Nothing qualifies: empty list."""
+
+NEWS_SCHEMA = {"type": "object", "properties": {"news": {"type": "array", "items": {"type": "object", "properties": {
+    "candidate": {"type": "integer"}, "summary": {"type": "string"}}, "required": ["candidate", "summary"]}}},
+    "required": ["news"]}
+
+
+def _llm(system: str, prompt: str, schema: dict) -> dict:
+    resp = client.models.generate_content(model=MODEL, contents=prompt, config=types.GenerateContentConfig(
+        system_instruction=system, response_mime_type="application/json", response_json_schema=schema))
+    return json.loads(resp.text)
+
+
 def research(p):
-    r, upd = {}, {}
+    """Exa gathers candidates; the model identifies the person and company in context, then keeps only the news that is
+    really about that company. Unverified results are dropped: no facts beat wrong facts."""
+    r, upd, profiles = {}, {}, []
+    since = dt.datetime.now(dt.timezone.utc) - NEWS_WINDOW
+    who = {k: p[k] for k in ("name", "title", "company", "email", "data")}
     pub = unipile.li_public_id(p["linkedin_url"] or "")
     if pub:
         prof = unipile.li_profile(pub)
@@ -141,12 +187,38 @@ def research(p):
         upd.update(li_id=prof["id"], li_state="connected" if dist == "FIRST_DEGREE" else "not_connected")
         upd["name"] = p["name"] or prof.get("display_name")
         r["linkedin"] = _trim_profile(prof)
-    if p["company"]:
+        profiles = [{"url": p["linkedin_url"], **r["linkedin"]}]
+    elif p["name"]:
         try:
-            r["company_news"] = [{k: x.get(k) for k in ("title", "published", "url")} | {"text": (x.get("text") or "")[:600]}
-                                 for x in tools.web_search(f"{p['company']} company news", 4, "news")]
+            profiles = tools.web_search(" ".join(filter(None, [p["name"], p["company"], p["email"]])), 5,
+                                        "linkedin profile", contents={"text": {"maxCharacters": 5000}})
         except Exception as e:  # research is best effort
-            r["company_news_error"] = str(e)[:200]
+            r["profile_search_error"] = str(e)[:200]
+    if not p["company"] and not profiles:
+        return _set(p["id"], research=r, **upd)
+    try:
+        ident = _llm(IDENTIFY, f"TODAY: {dt.date.today()}\nPROSPECT: {json.dumps(who, default=str)}\n\n"
+                               f"PROFILE CANDIDATES: {json.dumps(list(enumerate(profiles)), default=str)[:40000]}",
+                     IDENTIFY_SCHEMA)
+        r["research_note"] = ident["evidence"]
+        if (person := ident["person"]) and 0 <= person["candidate"] < len(profiles):
+            r["person"] = {k: person[k] for k in ("current_title", "current_company", "at_listed_company")}
+            r["person"]["source"] = profiles[person["candidate"]].get("url")
+            if not p["title"] and person["current_title"] and person["at_listed_company"] == "yes":
+                upd["title"] = person["current_title"]
+        co = ident["company"]
+        r["company"] = {k: co[k] for k in ("name", "domain", "location")}
+        news = tools.web_search(co["news_query"], 10, "news", startPublishedDate=since.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        picked = _llm(NEWS, f"TODAY: {dt.date.today()}\nWINDOW: published on or after {since:%Y-%m-%d}\n"
+                            f"COMPANY: {json.dumps(co)}\nPROSPECT: {json.dumps(who, default=str)}\n\n"
+                            f"NEWS CANDIDATES: {json.dumps(list(enumerate(news)), default=str)[:40000]}", NEWS_SCHEMA)
+        r["company_news"] = [{"published": (news[n["candidate"]].get("published") or "")[:10], "summary": n["summary"],
+                              "url": news[n["candidate"]].get("url")}
+                             for n in picked["news"] if 0 <= n["candidate"] < len(news)]
+    except Exception as e:  # unverified results are worse than none: keep whatever was verified before the failure
+        r["research_error"] = str(e)[:200]
+    if "linkedin" in r:
+        r["linkedin"] = r.pop("linkedin")  # last: the prompt truncates RESEARCH, keep verified facts ahead of the bulky profile
     _set(p["id"], research=r, **upd)
 
 
@@ -238,7 +310,10 @@ How you work (defaults):
   Don't email the referred person from this prospect.
 - Use action none to wait (e.g. invite pending: check back in 2-3 days; still pending after ~7 days: continue on email only).
 - Never invent facts about the prospect, or about yourself and the company (reasons, policies, how you work, customers,
-  numbers): if the company context doesn't say it, don't claim it. Flag 'action' whenever a human should step in; don't flag routine sends.
+  numbers): if the company context doesn't say it, don't claim it. Their role: only PROSPECT.title or RESEARCH.person
+  (verified); anything else on LinkedIn (bio, headline, other experience) may be a past job. No role given: don't name one.
+  RESEARCH.person.at_listed_company is no: don't assume they still work there.
+  Company events: only RESEARCH.company_news, and say how long ago it happened if it isn't recent. Flag 'action' whenever a human should step in; don't flag routine sends.
 - Times below are in {tz}. You work 24/7, weekends and nights included: never hold a message back for office hours or a weekday."""
 
 

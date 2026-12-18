@@ -16,9 +16,9 @@ def _exa(path, body):
     return r.json()
 
 
-def web_search(query: str, num_results: int = 8, category: str | None = None):
+def web_search(query: str, num_results: int = 8, category: str | None = None, **exa_params):
     body = {"query": query, "numResults": min(num_results, 20), "type": "auto",
-            "contents": {"text": {"maxCharacters": 1500}}}
+            "contents": {"text": {"maxCharacters": 1500}}, **exa_params}
     if category:
         body["category"] = category
     return [{"title": r.get("title"), "url": r.get("url"), "published": r.get("publishedDate"), "text": r.get("text")}
