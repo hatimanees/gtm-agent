@@ -174,6 +174,10 @@ def _llm(system: str, prompt: str, schema: dict) -> dict:
     return json.loads(resp.text)
 
 
+class ResearchPending(Exception):
+    """Verification couldn't run (e.g. model rate limit); retried on the next wake."""
+
+
 def research(p):
     """Exa gathers candidates; the model identifies the person and company in context, then keeps only the news that is
     really about that company. Unverified results are dropped: no facts beat wrong facts."""
@@ -215,8 +219,8 @@ def research(p):
         r["company_news"] = [{"published": (news[n["candidate"]].get("published") or "")[:10], "summary": n["summary"],
                               "url": news[n["candidate"]].get("url")}
                              for n in picked["news"] if 0 <= n["candidate"] < len(news)]
-    except Exception as e:  # unverified results are worse than none: keep whatever was verified before the failure
-        r["research_error"] = str(e)[:200]
+    except Exception as e:  # model busy/failed: save nothing, so the next wake researches again (never unverified facts)
+        raise ResearchPending(str(e)[:200]) from e
     if "linkedin" in r:
         r["linkedin"] = r.pop("linkedin")  # last: the prompt truncates RESEARCH, keep verified facts ahead of the bulky profile
     _set(p["id"], research=r, **upd)
@@ -544,7 +548,10 @@ def step(pid, reason: str):
         if p["paused"] or p["status"] == "do_not_contact" or                 db.q("select 1 from gtm.tenants where id=%s and outreach_paused", (p["tenant_id"],)):
             return
         if p["research"] is None:
-            research(p)
+            try:
+                research(p)
+            except ResearchPending:
+                return _set(pid, next_action_at=_now() + dt.timedelta(minutes=15))  # no first touch without verified research
             sync(_get(pid))  # pulls any existing LinkedIn conversation in as context
             p = _get(pid)
         now = _now()
