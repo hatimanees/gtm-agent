@@ -30,7 +30,7 @@ MIN_GAP = dt.timedelta(hours=2)          # never two unanswered sends to one per
 MAX_UNANSWERED = 7                       # hard stop on outbound touches without a reply
 # the user can change these per strategy (via chat), within these bounds
 LIMIT_BOUNDS = {"linkedin_invite": (1, 50), "linkedin": (1, 150), "email": (1, 500), "min_gap_hours": (0.5, 720), "max_unanswered": (1, 15)}
-SYNC_EVERY = dt.timedelta(hours=1)       # backstop poll; webhooks (registered in Unipile dashboard) are the fast path
+SYNC_EVERY = dt.timedelta(hours=1)       # backstop poll; webhooks (registered automatically per key) are the fast path
 ACTIVE = ("new", "active", "engaged")
 TERMINAL = ("meeting", "not_interested", "do_not_contact", "completed", "bounced", "error")
 TICK = dt.timedelta(minutes=5)            # how often app.py runs tick()
@@ -1042,8 +1042,17 @@ def tick() -> dict:
         _tick_lock.release()
 
 
+# We subscribe to everything; only these can change a prospect. The rest (receipts, drafts, calendar...) must not cost API calls.
+WAKE_EVENTS = {"message.new", "email.new", "email.new.bounce", "relation.new"}
+
+
 def on_webhook(payload: dict, tenant: str | None = None, user: str | None = None):
     """Unipile event: find the prospects it mentions, then sync (the API, not the payload, is the source of truth)."""
+    kind = str(payload.get("type") or "")
+    if kind.startswith("account."):
+        unipile.listed.cache_clear()  # connected, dropped or removed: don't send on a stale account list
+    if kind not in WAKE_EVENTS:
+        return 0
     raw = json.dumps(payload)
     strs = set(re.findall(r'"([^"\\]{3,300})"', raw))
     lower = [s.lower() for s in strs]
@@ -1077,4 +1086,6 @@ if __name__ == "__main__":  # self-checks for the pure logic, no network
     assert is_open(cairo, at("2026-12-27T09:00")) and not is_open(cairo, at("2026-12-27T17:00")) and not is_open(cairo, at("2026-12-25T11:00"))
     assert next_open(cairo, at("2026-12-24T18:00")) == at("2026-12-27T09:00")  # Thursday evening -> Sunday, over the Fri/Sat weekend
     assert next_open(cairo, at("2026-12-27T07:00")) == at("2026-12-27T09:00") and next_open(None, at("2026-12-25T03:00")) == at("2026-12-25T03:00")
+    db.q = lambda *a: (_ for _ in ()).throw(AssertionError("must not touch the DB"))
+    assert on_webhook({"type": "message.receipt.read"}) == on_webhook({"type": "account.add"}) == on_webhook({}) == 0
     print("outreach self-check ok")
