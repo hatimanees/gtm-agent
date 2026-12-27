@@ -31,11 +31,17 @@ def read_webpages(urls: list[str], subpages: int = 0, subpage_hint: str | None =
         body["subpages"] = min(subpages, 15)
         if subpage_hint:
             body["subpageTarget"] = subpage_hint
-    out = []
-    for r in _exa("contents", body)["results"]:
+    out, res = [], _exa("contents", body)
+    for r in res["results"]:
         out.append({"url": r.get("url"), "title": r.get("title"), "text": r.get("text")})
         out += [{"url": s.get("url"), "title": s.get("title"), "text": s.get("text")} for s in r.get("subpages") or []]
-    return out
+    each = max(1000, 27_000 // max(1, len(out)))  # every page gets a share of what the model can be shown
+    for p in out:
+        if len(p["text"] or "") > each:
+            p["text"] = p["text"][:each] + "... [cut; read this URL alone for more]"
+    got = {p["url"] for p in out}
+    failed = [s.get("id") for s in res.get("statuses") or [] if s.get("status") == "error" and s.get("id") not in got]
+    return {"pages": out, **({"could_not_read": failed} if failed else {})}
 
 
 def apollo_enrich_company(domain: str):
@@ -49,128 +55,101 @@ def apollo_enrich_company(domain: str):
     return {k: org.get(k) for k in keep if org.get(k)}
 
 
-# Lazy imports: outreach imports this module (and agent), so importing it at the top would be circular.
-def list_outreach():
-    import outreach
-    return outreach.list_outreach(db.current_tenant.get())
+# Lazy imports: control -> outreach -> agent -> this module, so importing it at the top would be circular.
+def query(sql: str):
+    import control
+    return control.query(db.current_tenant.get(), sql)
 
 
-def update_outreach(**kw):
-    import outreach
-    return outreach.update_outreach(db.current_tenant.get(), **kw)
+def outreach_action(action: str, where: str, value: str | None = None, preview: bool = False, confirmed: bool = False):
+    import control
+    return control.act(db.current_tenant.get(), action, where, value, preview, confirmed)
 
 
-def set_outreach_instructions(instructions: str):
-    import outreach
-    return outreach.set_outreach_instructions(db.current_tenant.get(), instructions)
+def campaign_settings(**kw):
+    import control
+    return control.settings(db.current_tenant.get(), **kw)
 
 
-def edit_outreach_instructions(old_text: str, new_text: str):
-    import outreach
-    return outreach.edit_outreach_instructions(db.current_tenant.get(), old_text, new_text)
-
-
-def set_outreach_limits(**kw):
-    import outreach
-    return outreach.set_outreach_limits(db.current_tenant.get(), **kw)
-
-
-def add_dashboard_card(title: str, sql: str, explanation: str):
-    t = db.current_tenant.get()
-    value = db.card_value(t, sql)  # test-run first: a card that errors is never saved
-    db.q("insert into gtm.dashboard_cards (tenant_id, title, sql, explanation) values (%s, %s, %s, %s)", (t, title, sql, explanation))
-    return {"saved": title, "current_value": value}
-
-
-def list_dashboard_cards():
-    return db.q("select id, title, sql, explanation from gtm.dashboard_cards where tenant_id=%s order by created_at",
-                (db.current_tenant.get(),))
-
-
-def remove_dashboard_card(card_id: str):
-    return db.q("delete from gtm.dashboard_cards where id=%s and tenant_id=%s returning title", (card_id, db.current_tenant.get()))
+def save(table: str, op: str, rows: list[dict] | None = None, id: str | None = None, values: dict | None = None,
+         column: str | None = None, old_text: str | None = None, new_text: str | None = None):
+    if table == "assets" and op != "delete":
+        raise ValueError("assets are scored by the upload evaluation and can't be edited")
+    if table == "dashboard_cards":  # a card that errors, or isn't one value, is never saved
+        for r in [*(rows or []), values or {}]:
+            if "sql" in r:
+                got, total = db.run_select(db.current_tenant.get(), r["sql"], 2)
+                if total != 1 or len(got[0]) != 1:
+                    raise ValueError(f"a card shows ONE value, but this returns {total} row(s) with {len(got[0]) if got else 0} column(s)")
+    if op == "insert":
+        out = db.insert(table, rows or [])
+    elif op == "update":
+        out = db.update(table, id, values or {})
+    elif op == "edit":
+        return db.edit_text(table, id, column, old_text or "", new_text or "")
+    elif op == "delete":
+        return {"deleted": db.delete(table, id)}
+    else:
+        raise ValueError("op must be insert, update, edit or delete")
+    import control
+    if table == "dashboard_cards":
+        control.audit(db.current_tenant.get(), "agent", f"card {op}", {"title": out[0]["title"]})
+        return {"saved": out[0]["title"], "id": out[0]["id"], "current_value": db.card_value(db.current_tenant.get(), out[0]["sql"])}
+    return {"saved": [{"id": r["id"], **({"name": r["name"]} if r.get("name") else {})} for r in out]}
 
 
 OBJ = {"type": "object", "additionalProperties": True}
+STR, BOOL, INT = {"type": "string"}, {"type": "boolean"}, {"type": "integer"}
+
+
+def _obj(required: list[str], **props) -> dict:
+    return {"type": "object", "properties": props, "required": required}
+
+
 TOOLS = {
-    "db_select": (db.select, "Read rows of the current tenant from a table. Filters are column=value equality.",
-                  {"type": "object", "properties": {"table": {"type": "string"}, "filters": OBJ,
-                                                    "limit": {"type": "integer"}}, "required": ["table"]}),
-    "db_insert": (db.insert, "Insert one or more rows for the current tenant. Returns inserted rows with ids.",
-                  {"type": "object", "properties": {"table": {"type": "string"},
-                                                    "rows": {"type": "array", "items": OBJ}},
-                   "required": ["table", "rows"]}),
-    "db_update": (db.update, "Update columns of one row (by id) of the current tenant. To change PART of an existing long text or "
-                             "JSON field (strategy, ICP, persona, knowledge...), use edit_text instead of rewriting the whole value.",
-                  {"type": "object", "properties": {"table": {"type": "string"}, "id": {"type": "string"},
-                                                    "values": OBJ}, "required": ["table", "id", "values"]}),
-    "edit_text": (db.edit_text, "Edit in place: replace one exact snippet (old_text, copied from db_select) with new_text inside a "
-                                "text or JSON column of one row. Everything else in that field stays as is. Prefer this over db_update "
-                                "for any change to existing content.",
-                  {"type": "object", "properties": {"table": {"type": "string"}, "id": {"type": "string"}, "column": {"type": "string"},
-                                                    "old_text": {"type": "string"}, "new_text": {"type": "string"}},
-                   "required": ["table", "id", "column", "old_text", "new_text"]}),
-    "db_delete": (db.delete, "Delete one row (by id) of the current tenant.",
-                  {"type": "object", "properties": {"table": {"type": "string"}, "id": {"type": "string"}},
-                   "required": ["table", "id"]}),
-    "web_search": (web_search, "Neural web search (Exa). Returns title, url, date and a text excerpt per result. "
-                               "category may be: company, news, research paper, pdf, github, personal site, linkedin profile, financial report.",
-                   {"type": "object", "properties": {"query": {"type": "string"}, "num_results": {"type": "integer"},
-                                                     "category": {"type": "string"}}, "required": ["query"]}),
-    "read_webpages": (read_webpages, "Fetch full text of up to 10 URLs. Set subpages>0 to also crawl linked pages "
-                                     "of the same site (e.g. 10 to cover pricing/customers/about); subpage_hint steers which (e.g. 'pricing case studies').",
-                      {"type": "object", "properties": {"urls": {"type": "array", "items": {"type": "string"}},
-                                                        "subpages": {"type": "integer"},
-                                                        "subpage_hint": {"type": "string"}}, "required": ["urls"]}),
-    "apollo_enrich_company": (apollo_enrich_company, "Firmographics for a company domain from Apollo (industry, headcount, revenue, funding, tech stack).",
-                              {"type": "object", "properties": {"domain": {"type": "string"}}, "required": ["domain"]}),
-    "list_outreach": (list_outreach, "Live outreach state: the standing instructions plus every prospect's id, status, objective, plan, "
-                                     "next check-in, flag, sent/reply counts and last touch.", {"type": "object", "properties": {}}),
-    "set_outreach_instructions": (set_outreach_instructions,
-        "Replace the company-wide standing instructions (cadence, tone, channels, offer, do/don't) that every prospect agent obeys, "
-        "for current and future prospects. Pass the FULL text. Only for writing them from scratch: to change, add or remove part "
-        "of existing instructions use edit_outreach_instructions. Wakes all live prospects so they "
-        "re-plan, and possibly send, under the new instructions right away.",
-        {"type": "object", "properties": {"instructions": {"type": "string"}}, "required": ["instructions"]}),
-    "edit_outreach_instructions": (edit_outreach_instructions,
-        "Edit the standing instructions in place: replace old_text (copied exactly from list_outreach) with new_text; the rest stays. "
-        "Empty old_text appends new_text; empty new_text deletes old_text. Wakes all live prospects to re-plan under the result.",
-        {"type": "object", "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["old_text", "new_text"]}),
-    "set_outreach_limits": (set_outreach_limits,
-        "Change this strategy's hard outreach limits, ONLY when the user asks. Pass just the ones to change. Bounds: linkedin_invite "
-        "1-50/day, linkedin 1-150/day, email 1-500/day, min_gap_hours 0.5-168, max_unanswered 1-15. Daily caps count across all of "
-        "this user's strategies. Returns the limits now in force. Warn the user that high LinkedIn volumes risk account restrictions.",
-        {"type": "object", "properties": {
-            "linkedin_invite": {"type": "integer", "description": "connection requests per day"},
-            "linkedin": {"type": "integer", "description": "LinkedIn messages per day"},
-            "email": {"type": "integer", "description": "emails per day"},
-            "min_gap_hours": {"type": "number", "description": "min hours between two unanswered messages to one person"},
-            "max_unanswered": {"type": "integer", "description": "max unanswered messages per person before stopping"}}}),
-    "update_outreach": (update_outreach,
-        "Change specific live prospects. `instruction` tells that prospect's agent what to do or change (e.g. 'follow up today on LinkedIn, "
-        "mention the pilot'); it wakes now, writes the message itself and may send a REAL message. Returns the resulting state.",
-        {"type": "object", "properties": {
-            "prospect_ids": {"type": "array", "items": {"type": "string"}, "description": "ids from list_outreach"},
-            "instruction": {"type": "string"},
-            "objective": {"type": "string", "description": "new objective"},
-            "paused": {"type": "boolean"},
-            "status": {"type": "string", "enum": ["active", "meeting", "not_interested", "do_not_contact", "completed"],
-                       "description": "active reopens a closed prospect; do_not_contact is permanent"},
-            "next_check_in": {"type": "string", "description": "ISO 8601 with timezone; only to reschedule without acting now"},
-            "clear_flag": {"type": "boolean"}}, "required": ["prospect_ids"]}),
-    "add_dashboard_card": (add_dashboard_card,
-        "Add a metric card to this company's Outreach dashboard. `sql` is ONE PostgreSQL SELECT returning one value (first column "
-        "of first row; format it in SQL, e.g. round(...)||'%'). Only tables `prospects` and `touches` exist (same columns as "
-        "gtm.prospects / gtm.touches, already filtered to this company); write them without a schema prefix. Status meanings: "
-        "new/active = being worked, engaged = replied, meeting = meeting booked, completed/not_interested/do_not_contact = closed. "
-        "touches.direction: out = we sent, in = they wrote, event = system event. `explanation`: one plain-English sentence a "
-        "non-technical person understands, saying exactly what is counted. The SQL is test-run; fix and retry on error.",
-        {"type": "object", "properties": {"title": {"type": "string"}, "sql": {"type": "string"}, "explanation": {"type": "string"}},
-         "required": ["title", "sql", "explanation"]}),
-    "list_dashboard_cards": (list_dashboard_cards, "This company's custom dashboard cards (id, title, sql, explanation).",
-                             {"type": "object", "properties": {}}),
-    "remove_dashboard_card": (remove_dashboard_card, "Remove a custom dashboard card by id (to change one: remove, then add).",
-                              {"type": "object", "properties": {"card_id": {"type": "string"}}, "required": ["card_id"]}),
+    "query": (query,
+        "Answer any question about this company's data with ONE PostgreSQL SELECT over the tables in the schema (joins, CTEs, group by, "
+        "date_trunc all work; already filtered to this company; plain table names, no ';'). Aggregate in SQL rather than reading rows. "
+        "If the result says INCOMPLETE you have not seen everything.", _obj(["sql"], sql=STR)),
+    "outreach": (outreach_action,
+        "Do one thing to EVERY prospect matching `where`, however many. Returns matched / changed / skipped with reasons, what was sent or "
+        "when it will be, and the campaign state afterwards. It may send REAL messages. Actions: start (uploaded, never-started prospects) | "
+        "pause | resume | instruct (value = what that prospect's agent should do or change; it acts on it now) | work_now | "
+        "reschedule (value = ISO time) | set_status (value = active reopens, meeting, not_interested, completed, do_not_contact = permanent) | "
+        "set_objective (value) | set_email (value; one prospect; reopens a bounced one) | clear_flag.",
+        _obj(["action", "where"], action={"type": "string", "enum": ["start", "pause", "resume", "instruct", "work_now", "reschedule",
+                                                                     "set_status", "set_objective", "set_email", "clear_flag"]},
+             where={"type": "string", "description": "'all', or a SQL condition on prospects, e.g. status='active' and company ilike '%acme%', or "
+                                                     "(select count(*) from touches t where t.prospect_id=p.id and t.direction='out')>=3"},
+             value=STR, preview={"type": "boolean", "description": "only count who would be affected"},
+             confirmed={"type": "boolean", "description": "the user agreed, after being told the number"})),
+    "campaign_settings": (campaign_settings,
+        "Change strategy-wide outreach settings; pass only what changes. Returns what changed and the campaign state afterwards.",
+        _obj([], paused={"type": "boolean", "description": "pause or resume the whole strategy"},
+             sending_hours={"type": "object", "description": "enforced by the system: nobody gets a message outside them, and sends spread evenly inside them",
+                            "properties": {"tz": {"type": "string", "description": "IANA, e.g. Africa/Cairo"}, "days": {"type": "array", "items": STR, "description": "Mon..Sun"},
+                                           "start": {"type": "string", "description": "HH:MM"}, "end": STR}},
+             limits={"type": "object", "description": "email 1-500/day, linkedin (messages) 1-150/day, linkedin_invite 1-50/day, min_gap_hours 0.5-168, "
+                                                      "max_unanswered 1-15. Daily caps count across all of this user's strategies.",
+                     "properties": {"email": INT, "linkedin": INT, "linkedin_invite": INT, "min_gap_hours": {"type": "number"}, "max_unanswered": INT}},
+             instructions={"type": "string", "description": "standing instructions for every prospect agent, FULL text; only to write them from scratch"},
+             edit_instructions=_obj(["old_text", "new_text"], old_text={"type": "string", "description": "exact snippet to replace; empty = append new_text"}, new_text=STR),
+             replan_now={"type": "boolean", "description": "wake everyone now to re-plan (may send); otherwise changes apply at each next check-in"},
+             email_account={"type": "string", "description": "connected mailbox name to send from; '' = none"},
+             linkedin_account=STR, booking_url=STR)),
+    "save": (save,
+        "Write the strategy tables, assets (delete only) and dashboard_cards. op insert: rows. op update: id + values. op edit: id + column + "
+        "old_text (exact, unique) + new_text; use it for any partial change to existing text or JSON. op delete: id, only when the user asked. "
+        "A dashboard card is {title, sql, explanation}: sql returns exactly one value, explanation is one plain sentence saying what is counted.",
+        _obj(["table", "op"], table=STR, op={"type": "string", "enum": ["insert", "update", "edit", "delete"]},
+             rows={"type": "array", "items": OBJ}, id=STR, values=OBJ, column=STR, old_text=STR, new_text=STR)),
+    "web_search": (web_search, "Web search. Returns title, url, date and a text excerpt per result. category: company, news, research paper, pdf, "
+                               "github, personal site, linkedin profile, financial report.",
+                   _obj(["query"], query=STR, num_results=INT, category=STR)),
+    "read_webpages": (read_webpages, "Full text of up to 10 URLs. subpages>0 also crawls linked pages of the same site (max 15); subpage_hint steers which.",
+                      _obj(["urls"], urls={"type": "array", "items": STR}, subpages=INT, subpage_hint=STR)),
+    "apollo_enrich_company": (apollo_enrich_company, "Firmographics for a company domain (industry, headcount, revenue, funding, tech stack).",
+                              _obj(["domain"], domain=STR)),
 }
 
 
@@ -180,5 +159,7 @@ def call(name: str, args: dict) -> str:
         result = TOOLS[name][0](**args)
         text = json.dumps(result, default=str, ensure_ascii=False)
     except Exception as e:  # tool errors go back to the model, not up the stack
-        text = json.dumps({"error": f"{type(e).__name__}: {e}"})
-    return text[:MAX_RESULT_CHARS]
+        text = json.dumps({"error": f"{type(e).__name__}: {e}"[:2000]})
+    if len(text) > MAX_RESULT_CHARS:
+        return f"[INCOMPLETE: first {MAX_RESULT_CHARS} of {len(text)} characters]\n" + text[:MAX_RESULT_CHARS]
+    return text

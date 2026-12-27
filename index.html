@@ -39,7 +39,7 @@
   .pill::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor;opacity:.8}
   .s-new,.s-active,.f-info,.p2{background:var(--warn-bg);color:var(--warn)} .s-new,.s-active{background:var(--info-bg);color:var(--info)}
   .s-engaged,.s-meeting,.f-done,.uploaded{background:var(--good-bg);color:var(--good)}
-  .s-do_not_contact,.s-error,.f-action,.p1{background:var(--bad-bg);color:var(--bad)}
+  .s-do_not_contact,.s-bounced,.s-error,.f-action,.p1{background:var(--bad-bg);color:var(--bad)}
   .badge{display:inline-grid;place-items:center;min-width:17px;height:17px;padding:0 5px;border-radius:999px;background:var(--bad-bg);color:var(--bad);font-size:10.5px;font-weight:600}
   input,select,textarea{font:inherit;color:var(--ink)}
   .input{height:36px;padding:0 12px;font-size:13.5px;border-radius:10px;border:0;background:var(--sunken);outline:none;box-shadow:inset 0 0 0 1px transparent;transition:box-shadow .15s,background .15s;min-width:0}
@@ -387,19 +387,22 @@ $("bookSave").onclick = async () => {
   try { const t = await setTenant({booking_url: $("bookUrl").value}); $("bookMsg").textContent = t.booking_url ? "Saved. Outreach shares it with interested prospects." : "Removed."; }
   catch(err){ $("bookMsg").textContent = "Error: " + err.message; }
 };
+let status = null;
+async function loadStatus(){ const t = tid; try { const s = await api(`/api/tenants/${t}/status`); if(t!==tid) return; status = s; } catch { status = null; } renderPause(); if(prospects.length) renderProspects(prospects); }
 function renderPause(){
-  const p = cur().outreach_paused;
-  $("pauseCard").innerHTML = `<div style="flex:1;min-width:0"><h3>${p ? "Outreach paused" : "Outreach running"}</h3><span class="muted" style="font-size:12.5px">${p
-    ? "Nothing is sent for this strategy until you resume. Replies still sync in." : "Agents send on schedule. Pause stops every message for this strategy."}</span></div>
+  const p = cur().outreach_paused, bad = [...(status?.blockers||[]).filter(b => !b.includes("PAUSED")), ...(status?.warnings||[])];
+  $("pauseCard").innerHTML = `<div style="flex:1;min-width:0"><h3>${p ? "Outreach paused" : status?.blockers?.length ? "Not sending right now" : "Outreach running"}</h3><span class="muted" style="font-size:12.5px">${p
+    ? "Nothing is sent for this strategy until you resume. Replies still sync in." : "Agents send on schedule. Pause stops every message for this strategy."}</span>
+    ${bad.map(b=>`<div class="auth-err" style="margin-top:6px;font-size:12.5px">${esc(b)}</div>`).join("")}</div>
     <button class="btn ${p ? "primary" : ""} sm" id="pauseBtn">${p ? "Resume outreach" : "Pause all outreach"}</button>`;
-  $("pauseBtn").onclick = async () => { $("pauseBtn").disabled = true; try { await setTenant({outreach_paused: !p}); } catch(err){ alert(err.message); } renderPause(); };
+  $("pauseBtn").onclick = async () => { $("pauseBtn").disabled = true; try { await setTenant({outreach_paused: !p}); } catch(err){ alert(err.message); } renderPause(); loadStatus(); };
 }
 async function loadPanel(){
   if(!tid) return;
   if(tab==="assets"){ $("bookUrl").value = cur().booking_url || ""; }
   if(tab==="assets") renderAssets(await api(`/api/tenants/${tid}/data`));
   if(tab==="playbook"){ const [d, pb] = await Promise.all([api(`/api/tenants/${tid}/data`), api(`/api/tenants/${tid}/playbook`)]); renderPlaybook(d, pb); }
-  if(tab==="outreach"){ renderPause(); loadUnipile(); loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); }
+  if(tab==="outreach"){ status = null; prospects = []; renderPause(); loadStatus(); loadUnipile(); loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); }
 }
 async function refresh(){
   if(!tid){ hello(); return; }
@@ -596,7 +599,7 @@ function renderPlaybook(d, pb){
     <div class="sec-h"><h2>Hard limits</h2><span class="muted" style="font-size:12.5px">enforced in code; ask the agent in chat to change them</span></div>
     <div class="card"><ul><li>Per day: ${L.per_day.linkedin_invite} connection requests, ${L.per_day.linkedin} LinkedIn messages, ${L.per_day.email} emails</li>
       <li>At least ${L.min_gap_hours}h between two unanswered messages to the same person</li><li>At most ${L.max_unanswered} unanswered messages per person, then it stops</li>
-      <li>Do not contact is permanent</li></ul></div>
+      <li>Sending hours: ${esc(L.hours)}</li><li>Do not contact is permanent</li></ul></div>
     <div class="sec-h"><h2>Files it may attach</h2><span class="muted" style="font-size:12.5px">uploaded assets scoring 50+, never on a first touch</span></div>
     ${pb.attachable.length ? `<div class="card"><ul>${pb.attachable.map(a => `<li><b style="font-weight:600">${esc(a.filename)}</b><div class="muted">${esc(a.summary)}</div></li>`).join("")}</ul></div>` : empty("None yet. Upload assets in the Assets tab.")}`;
 }
@@ -616,7 +619,7 @@ $("sheetUpload").onclick = async e => {
 $("sheetStart").onclick = async e => {
   if(!tid) return; e.target.disabled = true;
   try { const r = await json(`/api/tenants/${tid}/prospects/start`, {});
-        $("importResult").textContent = r.started ? `Started outreach to ${r.started} new prospect${r.started>1?"s":""}.` : "No uploaded prospects waiting to start.";
+        $("importResult").textContent = r.started ? `Started ${r.started} prospect${r.started>1?"s":""}. ` + (r.blockers.length ? `Nothing goes out yet: ${r.blockers.join("; ")}.` : r.timing||"") : "No uploaded prospects waiting to start.";
   } catch(err){ $("importResult").textContent = "Error: " + err.message; }
   e.target.disabled = false; loadPanel();
 };
@@ -626,11 +629,11 @@ async function loadCards(){
 }
 function renderProspects(ps){
   prospects = ps;
-  const by = s => ps.filter(p=>p.status===s).length, flags = ps.filter(p=>p.flag_level).length, act = ps.filter(p=>p.flag_level==="action").length;
+  const by = s => ps.filter(p=>p.status===s).length, act = ps.filter(p=>p.flag_level==="action").length;
   $("flagBadge").innerHTML = act ? `<span class="badge">${act}</span>` : "";
-  $("stats").innerHTML = [["Prospects",ps.length,"Everyone uploaded."],["Working",by("new")+by("active"),"Outreach in progress, no reply yet."],
-    ["Replied",by("engaged"),"They wrote back; the agent is talking to them."],["Meetings",by("meeting"),"A meeting is booked."],
-    ["Flags",flags,"Something needs your look (any flag level)."],["Closed",by("completed")+by("not_interested")+by("do_not_contact"),"Done, not interested, or do not contact."]]
+  $("stats").innerHTML = [["Prospects",ps.length,"Everyone uploaded."],["Working",ps.filter(p=>!p.paused&&["new","active"].includes(p.status)).length,"Outreach in progress, no reply yet."],
+    ["Replied",ps.filter(p=>p.replies>0).length,"People who have written back."],["Meetings",by("meeting"),"A meeting is booked."],
+    ["Needs you",act,"Prospects waiting for something from you."],["Bounced",status?.prospects?.bounced ?? by("bounced"),"Their email address doesn't work."],["Closed",by("completed")+by("not_interested")+by("do_not_contact"),"Done, not interested, or do not contact."]]
     .map(([k,v,x])=>metric(v,k,x)).join("");
   $("prospects").innerHTML = ps.map(p=>`<tr data-id="${p.id}">
     <td><b style="font-weight:600">${esc(p.name||p.email)}</b><div class="muted">${esc([p.title,p.company].filter(Boolean).join(" · "))}</div></td>
@@ -661,7 +664,7 @@ async function openProspect(id){
 }
 $("pdClose").onclick = () => { $("pd").close(); };
 $("pd").onclose = () => history.replaceState(null, "", location.pathname);
-setInterval(async () => { if(tab==="outreach" && tid && !document.hidden){ loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); } }, 30000);
+setInterval(async () => { if(tab==="outreach" && tid && !document.hidden){ loadCards(); loadStatus(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); } }, 30000);
 if(location.hash.startsWith("#p=")){ document.querySelector('[data-tab=outreach]').click(); openProspect(location.hash.slice(3)).catch(() => history.replaceState(null, "", location.pathname)); }
 // ---------------------------------------------------------------- account
 const logoutIc = svg('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>');

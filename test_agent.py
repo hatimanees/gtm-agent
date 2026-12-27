@@ -1,0 +1,336 @@
+"""End-to-end checks of the chat agent's tools and the outreach engine on a throwaway Postgres. No Unipile, no model, no real sends.
+Run:  TEST_DB_URL=postgresql://postgres@127.0.0.1:5432/gtmtest pytest test_agent.py      (the gtm schema in that DB is DROPPED)"""
+import datetime as dt
+import os
+from types import SimpleNamespace as NS
+
+import pytest
+
+URL = os.environ.get("TEST_DB_URL", "")
+if not any(h in URL for h in ("127.0.0.1", "localhost")):
+    pytest.skip("needs TEST_DB_URL pointing at a local throwaway database", allow_module_level=True)
+os.environ["SUPABASE_DB_URL"] = URL
+os.environ.setdefault("GOOGLE_VERTEX_PROJECT", "test")
+os.environ["SECRET_KEY"] = "test"
+os.environ.pop("NOTIFY_EMAIL", None)
+
+import db  # noqa: E402
+
+assert os.environ["SUPABASE_DB_URL"] == URL, "a .env file overrode the test database"
+import agent  # noqa: E402
+import control  # noqa: E402
+import outreach  # noqa: E402
+import tools  # noqa: E402
+import unipile  # noqa: E402
+
+CAIRO = {"tz": "Africa/Cairo", "days": [0, 1, 2, 3, 4, 5, 6], "start": "00:00", "end": "23:59"}
+
+
+@pytest.fixture(autouse=True)
+def world(monkeypatch):
+    """Fresh schema, two companies, a fake Unipile and a fake prospect model."""
+    db.q("drop schema if exists gtm cascade; drop schema if exists cards cascade")
+    db._columns.cache = db._enums.cache = None
+    db.migrate()
+    outreach._health.clear(), agent.RUNNING.clear(), agent.STOP.clear()
+    w = NS(sent=[], inbox=[], accounts=[{"id": "M", "provider": "google", "name": "me@x.io", "status": "running"}], down=None, decisions=0, during=None,
+           send_error=None, decide={"action": "email", "subject": "hello", "text": "hi there"})
+    u = db.q("insert into gtm.users (email, pw_hash) values ('a@x.io','x') returning id")[0]["id"]
+    db.q("insert into gtm.unipile_keys (user_id, key_enc) values (%s,%s)", (u, unipile.encrypt("k")))
+    w.tid, w.other = (str(db.q("insert into gtm.tenants (name, owner_id, unipile_email_account) values (%s,%s,'M') returning id", (n, o))[0]["id"])
+                      for n, o in (("mine", u), ("theirs", None)))
+    db.current_tenant.set(w.tid)
+
+    def call(method, path, key=None, **kw):
+        if w.down:
+            raise RuntimeError(w.down)
+        if path == "/accounts":
+            return {"data": w.accounts}
+        if path.endswith("/emails/send"):
+            if w.send_error:
+                raise w.send_error
+            w.sent.append(kw["json"])
+            return {"id": f"e{len(w.sent)}"}
+        if path.endswith("/emails"):
+            return {"data": [e for e in w.inbox if e["from"] == kw["params"]["from"]]}
+        raise AssertionError(path)
+
+    def decide(p, reason, text, can, notes):
+        w.decisions += 1
+        if w.during:
+            w.during(p)
+        return {"reasoning": "r", "status": "active", "next_check_in_hours": 72, "plan": "p", "flag_level": "none", **w.decide}
+    for cached in ("running", "listed"):
+        if hasattr(getattr(unipile, cached, None), "cache_clear"):
+            getattr(unipile, cached).cache_clear()
+    monkeypatch.setattr(unipile, "call", call)
+    monkeypatch.setattr(outreach, "_decide", decide)
+    monkeypatch.setattr(outreach, "research", lambda p: outreach._set(p["id"], research={}))
+    monkeypatch.setattr(control.threading, "Thread", lambda target, daemon: NS(start=lambda: None))  # tests tick by hand
+    return w
+
+
+def add(tid, n=1, **kw):
+    kw = {"status": "active", "paused": False, "research": {}, "objective": "o", **kw}
+    ids = []
+    for i in range(n):
+        p = db.q("insert into gtm.prospects (tenant_id, name, company, email, objective, next_action_at) values (%s,%s,'Co',%s,'o',now()) returning id",
+                 (tid, f"P{i}", f"p{i}-{os.urandom(3).hex()}@co.eg"))[0]["id"]
+        outreach._set(p, **kw)
+        ids.append(p)
+    return ids
+
+
+def touch(pid, channel="email", direction="out", body="b", days=0.0):
+    p = outreach._get(pid)
+    outreach._touch(p, channel, direction, body, at=outreach._now() - dt.timedelta(days=days))
+
+
+def one(pid):
+    return outreach._get(pid)
+
+
+# ---------------------------------------------------------------- the failures that started this
+
+def test_start_everyone_means_everyone(world):
+    add(world.tid, 280, status="new", paused=True, research=None)
+    r = control.act(world.tid, "start", "all")
+    assert (r["matched"], r["changed"]) == (280, 280)
+    assert r["campaign_now"]["prospects"]["total"] == 280 and r["campaign_now"]["prospects"]["being_worked"] == 280
+    assert control.act(world.tid, "start", "all")["skipped"] == {"already started": 280}
+
+
+def test_snapshot_tells_the_truth(world):
+    ids = add(world.tid, 10)
+    for i in ids:
+        touch(i, days=1)
+    touch(ids[0], "event", "event", "Email bounced (x@y.z)"), touch(ids[1], direction="in")
+    s = control.snapshot(world.tid)
+    assert (s["prospects"]["total"], s["sent"]["emails_total"], s["prospects"]["bounced"], s["prospects"]["replied"]) == (10, 10, 1, 1)
+    assert s["blockers"] == [] and s["sending_now"]
+    world.down = 'unipile GET /accounts -> 403: {"type":"api/inactive_subscription"}'
+    outreach._health.clear()
+    s = control.snapshot(world.tid)
+    assert not s["sending_now"] and "subscription is inactive" in s["blockers"][0]
+
+
+def test_query_says_when_incomplete(world):
+    add(world.tid, 250)
+    r = control.query(world.tid, "select name, email from prospects")
+    assert r["total_rows"] == 250 and r["rows_shown"] == 200 and "INCOMPLETE" in r
+    assert "INCOMPLETE" not in control.query(world.tid, "select count(*) n from prospects")
+    r = control.query(world.tid, "select rpad('x', 9000, 'x') t from prospects limit 9")
+    assert r["rows_shown"] < 9 and "INCOMPLETE" in r and "cut" in r["note"]
+
+
+# ---------------------------------------------------------------- sandbox
+
+def test_sql_never_reaches_another_company(world):
+    add(world.other, 3), add(world.tid, 1)
+    assert control.query(world.tid, "select count(*) n from prospects")["rows"] == [{"n": 1}]
+    for bad in ["select * from gtm.tenants", "select * from gtm/**/.tenants", "select * from tenants", "select * from users", "select 1; select 2",
+                f"select set_config('cards.key','{world.other}',true), count(*) from prospects", "update prospects set name='x'",
+                "with x as (delete from prospects returning 1) select * from x", "select pg_sleep(9)"]:
+        assert "error" in tools.call("query", {"sql": bad}), bad
+    # even knowing the other company's id, the key is what counts
+    key = db.q("select card_key from gtm.tenants where id=%s", (world.other,))[0]["card_key"]
+    assert str(key) != world.other
+    for bad in ["true) or exists (select 1 from gtm.users", "1=1; delete from prospects", ""]:
+        with pytest.raises(Exception):
+            control.act(world.tid, "pause", bad)
+    assert control.act(world.tid, "pause", "true or true")["matched"] == 1  # still only our own
+
+
+def test_untrusted_card_must_be_one_value(world):
+    ok = {"table": "dashboard_cards", "op": "insert", "rows": [{"title": "t", "sql": "select count(*) from prospects", "explanation": "e"}]}
+    assert '"current_value": 0' in tools.call("save", ok)
+    ok["rows"][0]["sql"] = "select direction, count(*) from touches group by 1"
+    assert "ONE value" in tools.call("save", ok)
+    assert "error" in tools.call("save", {"table": "prospects", "op": "update", "id": "x", "values": {"status": "active"}})
+    assert "error" in tools.call("save", {"table": "assets", "op": "update", "id": "x", "values": {"score": 100}})
+
+
+# ---------------------------------------------------------------- actions
+
+def test_bulk_skips_are_explained_and_dnc_needs_consent(world):
+    a, b, c = add(world.tid, 3)
+    outreach._set(a, status="do_not_contact"), outreach._set(b, paused=True)
+    r = control.act(world.tid, "reschedule", "all", "2030-01-01T10:00")
+    assert r["changed"] == 1 and r["skipped"] == {"do not contact (permanent)": 1, "paused": 1}
+    r = control.act(world.tid, "set_status", "all", "do_not_contact")
+    assert r["changed"] == 0 and "NOT_DONE" in r and one(c)["status"] == "active"
+    assert control.act(world.tid, "set_status", "all", "do_not_contact", confirmed=True)["changed"] == 2
+    assert control.act(world.tid, "clear_flag", "all")["skipped"] == {"no flag": 3}
+    assert db.q("select count(*) n from gtm.audit_log")[0]["n"] == 2
+
+
+def test_instruct_one_reports_what_was_sent(world):
+    p, = add(world.tid)
+    r = control.act(world.tid, "instruct", f"id = '{p}'", "say hi")
+    assert "sent email: hi there" in r["results"]["P0"] and len(world.sent) == 1
+
+
+def test_settings_are_all_or_nothing(world):
+    with pytest.raises(Exception):
+        control.settings(world.tid, paused=True, email_account="nobody@x.io")
+    with pytest.raises(ValueError):
+        control.settings(world.tid, paused=True, limits={"email": 9999})
+    assert not control.snapshot(world.tid)["blockers"]
+    r = control.settings(world.tid, sending_hours={"tz": "Africa/Cairo", "days": ["Sun", "Mon"], "start": "09:00", "end": "17:00"},
+                         limits={"email": 50}, edit_instructions={"old_text": "", "new_text": "be brief"}, email_account="ME@x.io")
+    assert "Mon Sun 09:00-17:00 Africa/Cairo" == r["campaign_now"]["limits"]["sending_hours"] and r["campaign_now"]["limits"]["per_day"]["email"] == 50
+    assert outreach._instructions(world.tid) == "be brief"
+
+
+# ---------------------------------------------------------------- engine
+
+def test_dead_mailbox_costs_no_model_calls_and_keeps_flags(world):
+    p, = add(world.tid, flag_level="info", flag_reason="mine")
+    world.down = "inactive_subscription"
+    assert outreach.tick()["blocked"] == 1
+    assert world.decisions == 0 and one(p)["flag_reason"] == "mine"
+    assert "inactive" in db.q("select send_blocked b from gtm.tenants where id=%s", (world.tid,))[0]["b"]
+    world.down = None
+    outreach.tick()
+    assert len(world.sent) == 1 and db.q("select send_blocked b from gtm.tenants where id=%s", (world.tid,))[0]["b"] is None
+
+
+def test_checks_for_replies_before_following_up(world):
+    p, = add(world.tid)
+    touch(p, days=4)
+    world.inbox = [{"id": "r1", "from": one(p)["email"], "subject": "Re", "body_plain": "not interested", "date": outreach._now().isoformat()}]
+    seen = []
+    world.during = lambda x: seen.append(x["reply_pending_at"])
+    outreach.step(p, "scheduled")
+    assert seen and seen[0] is not None  # the model saw the reply, instead of following up over it
+    q, = add(world.tid)
+    touch(q, days=4)
+    real, unipile.emails_from = unipile.emails_from, lambda *a: (_ for _ in ()).throw(RuntimeError("inbox down"))
+    try:
+        n = len(world.sent)
+        assert "couldn't check for replies" in outreach.step(q, "scheduled") and len(world.sent) == n and one(q)["sync_error"]
+    finally:
+        unipile.emails_from = real
+
+
+def test_user_change_during_writing_wins(world):
+    for change in ({"status": "do_not_contact"}, {"paused": True}):
+        p, = add(world.tid)
+        world.during = lambda x: outreach._set(x["id"], **change)
+        assert outreach.step(p, "x").startswith("stopped") and world.sent == []
+        assert all(one(p)[k] == v for k, v in change.items())
+
+
+def test_sending_hours_hold_everyone_but_replies(world):
+    now = dt.datetime.now(dt.timezone.utc)
+    shut = {"tz": "UTC", "days": [(now.weekday() + 3) % 7], "start": "09:00", "end": "17:00"}
+    db.q("update gtm.tenants set send_window=%s where id=%s", (outreach.Jsonb(shut), world.tid))
+    p, r = add(world.tid, 2)
+    outreach._set(r, reply_pending_at=now)
+    outreach.tick()
+    assert [m["to"][0]["email"] for m in world.sent] == [one(r)["email"]]
+    assert "outside sending hours" in outreach.step(p, "x") and one(p)["next_action_at"] > now + dt.timedelta(days=1)
+
+
+def test_pace_spreads_the_day():
+    w = {"tz": "UTC", "days": list(range(7)), "start": "09:00", "end": "17:00"}
+    at = dt.datetime(2026, 12, 28, 9, tzinfo=dt.timezone.utc)
+    real = outreach.limits, outreach._used
+    outreach.limits, outreach._used = (lambda t: {"per_day": {"email": 200}}), (lambda t, w: {"email": 0})
+    try:
+        assert outreach.pace("t", w, at) == 3 and outreach.pace("t", w, at + dt.timedelta(hours=7, minutes=50)) == 10 and outreach.pace("t", None, at) == 10
+    finally:
+        outreach.limits, outreach._used = real
+
+
+def test_new_subject_starts_a_new_thread(world):
+    p, = add(world.tid)
+    db.q("update gtm.tenants set outreach_limits='{\"min_gap_hours\": 0}'")
+    outreach.step(p, "1")
+    world.decide = {"action": "email", "subject": "ignored", "text": "two"}
+    outreach.step(p, "2")
+    world.decide = {"action": "email", "subject": "fresh", "text": "three", "new_thread": True}
+    outreach.step(p, "3")
+    assert [m["subject"] for m in world.sent] == ["hello", "Re: hello", "fresh"]
+    assert "reply_to_provider_id" in world.sent[1] and "reply_to_provider_id" not in world.sent[2]
+
+
+def test_unconfirmed_send_is_never_repeated(world):
+    p, = add(world.tid)
+    world.send_error = outreach.httpx.ReadTimeout("x")
+    assert "may or may not" in outreach.step(p, "x")
+    world.send_error = None
+    outreach._set(p, next_action_at=outreach._now(), last_synced_at=outreach._now())
+    outreach.step(p, "again")
+    assert world.sent == []  # recorded as a touch, so the minimum gap holds
+
+
+def test_bounce_is_not_an_opt_out(world):
+    p, = add(world.tid)
+    addr = one(p)["email"]
+    outreach.on_webhook({"type": "email.new.bounce", "to": addr}, tenant=world.tid)
+    assert (one(p)["status"], one(p)["email"], one(p)["next_action_at"]) == ("bounced", addr, None)
+    assert outreach.step(p, "x") == "not worked: bounced"
+    r = control.act(world.tid, "set_email", f"id='{p}'", "new@co.eg")
+    assert "sent email" in r["results"]["P0"] and world.sent[0]["to"][0]["email"] == "new@co.eg"
+
+
+def test_migration_from_the_live_schema(world):
+    """Old constraint, bounces filed as do_not_contact: reclassified once; a later do_not_contact stays."""
+    a, b, c = add(world.tid, 3)
+    touch(a, "event", "event", "Email bounced (a@co.eg)"), touch(b, "event", "event", "Email bounced (b@co.eg)"), touch(b, direction="in")
+    for p in (a, b, c):
+        outreach._set(p, status="do_not_contact")
+    outreach._set(a, email=None), outreach._set(b, email=None)
+    db.q("alter table gtm.prospects drop constraint prospects_status_check")
+    db.q("alter table gtm.prospects add constraint prospects_status_check check (status in ('new','active','engaged','meeting','not_interested','do_not_contact','completed','error'))")
+    db.migrate()
+    assert [one(p)["status"] for p in (a, b, c)] == ["bounced", "do_not_contact", "do_not_contact"] and one(a)["email"] == "a@co.eg"
+    outreach._set(a, status="do_not_contact"), db.migrate()
+    assert one(a)["status"] == "do_not_contact"
+
+
+# ---------------------------------------------------------------- the chat loop
+
+def reply(text=None, calls=(), finish="STOP"):
+    return NS(text=text, function_calls=[NS(name=n, args=a) for n, a in calls], candidates=[NS(content=agent.types.Content(role="model", parts=[]), finish_reason=NS(name=finish))])
+
+
+def script(monkeypatch, *steps):
+    seen, it = [], iter(steps)
+
+    def gen(model, contents, config):
+        seen.append(config.system_instruction)
+        x = next(it)
+        if isinstance(x, Exception):
+            raise x
+        return x
+    monkeypatch.setattr(agent, "client", NS(models=NS(generate_content=gen)))
+    return seen
+
+
+def test_every_model_call_sees_fresh_numbers(world, monkeypatch):
+    add(world.tid, 280, status="new", paused=True)
+    db.q("insert into gtm.chat_messages (tenant_id, role, content) values (%s,'assistant','we have 61 prospects')", (world.tid,))
+    seen = script(monkeypatch, reply(calls=[("outreach", {"action": "start", "where": "all"})]), reply("Started 280."))
+    r = agent.run(world.tid, "run the campaign")
+    assert '"uploaded_not_started": 280' in seen[0] and '"being_worked": 280' in seen[1] and r["reply"] == "Started 280."
+    m = db.q("select content, tools from gtm.chat_messages where role='assistant' order by id desc limit 1")[0]
+    assert m["content"] == "Started 280." and m["tools"][0]["tool"] == "outreach"
+
+
+def test_failed_and_empty_turns_are_recoverable(world, monkeypatch):
+    seen = script(monkeypatch, reply(calls=[("query", {"sql": "select 1 a"})]), RuntimeError("503"), reply(""), reply("", finish="SAFETY"), reply("ok"))
+    assert "say 'continue'" in agent.run(world.tid, "hi")["reply"]
+    r = agent.run(world.tid, "continue")
+    assert "Tools you ran in the previous turn" in seen[2] and "select 1 a" in seen[2] and "SAFETY" in r["reply"]
+    agent.RUNNING.add(world.tid)
+    assert "Still working" in agent.run(world.tid, "again")["reply"]
+
+
+def test_context_stays_small(world):
+    import json
+    decl = sum(len(json.dumps([n, d, s])) for n, (_, d, s) in tools.TOOLS.items())
+    print("\nsystem", len(agent.SYSTEM), "schema", len(db.schema_text()), "tools", decl, "state", len(json.dumps(control.snapshot(world.tid), default=str)))
+    assert len(tools.TOOLS) <= 8 and decl < 7_400  # the 16 old tools took 7,400
+    assert "status{new|active" in db.schema_text()

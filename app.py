@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 import agent
 import assets
+import control
 import db
 import outreach
 import unipile
@@ -178,21 +179,17 @@ def chat_stop(tid: str):
 
 
 class Settings(BaseModel):
-    outreach_paused: bool | None = None
+    outreach_paused: bool | None = None  # saved as control.settings' `paused`
     booking_url: str | None = None  # "" clears it
 
 
 @app.patch("/api/tenants/{tid}")
 def tenant_settings(tid: str, body: Settings):
     _tenant(tid)
-    vals = body.model_dump(exclude_none=True)
-    if "booking_url" in vals:
-        url = vals["booking_url"].strip()
-        if url and not url.startswith(("https://", "http://")):
-            raise HTTPException(400, "booking link must start with https://")
-        vals["booking_url"] = url or None
-    for k, v in vals.items():  # k is a pydantic field name, never user text
-        db.q(f"update gtm.tenants set {k}=%s where id=%s", (v, tid))
+    try:
+        control.settings(tid, actor="user", paused=body.outreach_paused, booking_url=body.booking_url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return db.q(f"select {TENANT_COLS} from gtm.tenants where id=%s", (tid,))[0]
 
 
@@ -389,21 +386,23 @@ async def upload_prospects(tid: str, file: UploadFile = File(...), objective: st
     if len(data) > 5 * 1024 * 1024:
         raise HTTPException(400, "file too large (max 5 MB)")
     try:
-        res = outreach.import_prospects(tid, file.filename or "upload.csv", data, objective.strip())
+        res = await run_in_threadpool(outreach.import_prospects, tid, file.filename or "upload.csv", data, objective.strip())
     except Exception as e:
         raise HTTPException(400, f"could not read sheet: {e}")
     return res  # added paused; POST .../prospects/start releases them
 
 
 @app.post("/api/tenants/{tid}/prospects/start")
-def start_prospects(tid: str, bg: BackgroundTasks):
+def start_prospects(tid: str):
     _tenant(tid)
-    n = db.q("""update gtm.prospects p set paused = false, next_action_at = now()
-                where tenant_id=%s and paused and status='new'
-                  and not exists (select 1 from gtm.touches t where t.prospect_id=p.id and t.direction='out')
-                returning id""", (tid,))
-    bg.add_task(outreach.tick)
-    return {"started": len(n)}
+    r = control.act(tid, "start", "all", actor="user")
+    return {"started": r["changed"], "blockers": r.get("campaign_now", {}).get("blockers", []), "timing": r.get("timing")}
+
+
+@app.get("/api/tenants/{tid}/status")
+def campaign_status(tid: str):
+    _tenant(tid)
+    return control.snapshot(tid)
 
 
 @app.get("/api/tenants/{tid}/prospects")
@@ -456,7 +455,8 @@ def prospect_op(pid: str, body: Op, bg: BackgroundTasks):
     _own_prospect(pid)
     if body.op not in sets:
         raise HTTPException(400, "unknown op")
-    db.q(f"update gtm.prospects set {sets[body.op]}, updated_at = now() where id=%s", (pid,))
+    p = db.q(f"update gtm.prospects set {sets[body.op]}, updated_at = now() where id=%s returning tenant_id, name, email", (pid,))[0]
+    control.audit(p["tenant_id"], "user", body.op, {"prospect": p["name"] or p["email"]})
     if body.op == "run":
         bg.add_task(outreach.step, pid, "the human asked you to look at this prospect now")
     return {"ok": True}

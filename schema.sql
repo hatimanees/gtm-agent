@@ -143,7 +143,7 @@ alter table gtm.tenants add column if not exists unipile_linkedin_account text;
 alter table gtm.tenants add column if not exists unipile_email_account text;
 
 -- Generative dashboard: metric cards the chat agent writes as one SELECT. Each runs read-only as role gtm_cards,
--- which can only see the cards.* views; those filter to the tenant in cards.tenant, so a card never sees another company.
+-- which can only see the cards.* views (end of this file). The chat agent's `query` tool uses the same sandbox.
 create table if not exists gtm.dashboard_cards (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references gtm.tenants on delete cascade,
@@ -151,17 +151,12 @@ create table if not exists gtm.dashboard_cards (
   created_at timestamptz not null default now()
 );
 create schema if not exists cards;
-create or replace view cards.prospects with (security_barrier) as
-  select * from gtm.prospects where tenant_id = nullif(current_setting('cards.tenant', true), '')::uuid;
-create or replace view cards.touches with (security_barrier) as
-  select * from gtm.touches where tenant_id = nullif(current_setting('cards.tenant', true), '')::uuid;
 do $$ begin
   if not exists (select from pg_roles where rolname = 'gtm_cards') then create role gtm_cards nologin; end if;
 end $$;
 grant gtm_cards to current_user;
 revoke all on schema cards from public;
 grant usage on schema cards to gtm_cards;
-grant select on cards.prospects, cards.touches to gtm_cards;
 
 -- Asset files live in Postgres (Render's disk is wiped on every deploy) so the outreach agent can attach them.
 create table if not exists gtm.asset_files (
@@ -200,3 +195,48 @@ update gtm.users set unipile_key_enc = null where unipile_key_enc is not null;
 insert into gtm.unipile_keys (user_id, key_enc, label) select owner_id, unipile_key_enc, name from gtm.tenants
   where owner_id is not null and unipile_key_enc is not null;
 update gtm.tenants set unipile_key_enc = null where owner_id is not null and unipile_key_enc is not null;
+
+-- Sending hours, enforced by the engine: {"tz": "Africa/Cairo", "days": [6,0,1,2,3], "start": "09:00", "end": "17:00"} (0 = Monday). null = any time.
+alter table gtm.tenants add column if not exists send_window jsonb;
+alter table gtm.tenants add column if not exists send_blocked text;      -- why the engine can't send right now (e.g. mailbox disconnected)
+alter table gtm.prospects add column if not exists sync_error text;      -- last failed Unipile sync; cleared by the next good one
+
+-- 'bounced' = the only address we had is dead. Not an opt-out: a new address reopens them.
+do $$ begin
+  if not exists (select from pg_constraint where conrelid = 'gtm.prospects'::regclass and conname = 'prospects_status_check'
+                 and pg_get_constraintdef(oid) like '%bounced%') then
+    alter table gtm.prospects drop constraint if exists prospects_status_check;
+    alter table gtm.prospects add constraint prospects_status_check check (status in
+      ('new','active','engaged','meeting','not_interested','do_not_contact','completed','bounced','error'));
+    -- once, together with the new status: bounces the agent had filed as completed / do_not_contact / still active
+    update gtm.prospects p set status = 'bounced', next_action_at = null, updated_at = now(),
+           email = (select b.addr from (select substring(t.body from '^Email bounced \((.+)\)$') addr from gtm.touches t
+                    where t.prospect_id = p.id and t.body like 'Email bounced (%' order by t.id desc limit 1) b
+                    where not exists (select 1 from gtm.prospects o where o.tenant_id = p.tenant_id and lower(o.email) = lower(b.addr)))
+     where p.email is null and p.linkedin_url is null and p.li_id is null
+       and p.status in ('new','active','completed','do_not_contact')
+       and exists (select 1 from gtm.touches t where t.prospect_id = p.id and t.body like 'Email bounced (%')
+       and not exists (select 1 from gtm.touches t where t.prospect_id = p.id and t.direction = 'in');
+  end if;
+end $$;
+
+-- Who changed what in a campaign, and when (append-only).
+create table if not exists gtm.audit_log (
+  id bigserial primary key,
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  actor text not null check (actor in ('agent','user','engine')), action text not null, detail jsonb,
+  created_at timestamptz not null default now()
+);
+create index if not exists audit_log_tenant_idx on gtm.audit_log (tenant_id);
+
+-- What agent-written SQL can see: this tenant's rows only. The tenant is found by an unguessable key, so changing the setting
+-- can't reach another company. No credentials, sessions, chat or file contents here.
+alter table gtm.tenants add column if not exists card_key uuid not null default gen_random_uuid();
+do $$ declare t text; begin
+  foreach t in array array['prospects','touches','company_profiles','competitors','knowledge','icps','personas','strategies',
+                           'asset_requests','assets','dashboard_cards','audit_log'] loop
+    execute format('create or replace view cards.%1$I with (security_barrier) as select * from gtm.%1$I where tenant_id = '
+                   '(select id from gtm.tenants where card_key = nullif(current_setting(''cards.key'', true), '''')::uuid)', t);
+    execute format('grant select on cards.%I to gtm_cards', t);
+  end loop;
+end $$;
