@@ -66,6 +66,11 @@ def outreach_action(action: str, where: str, value: str | None = None, preview: 
     return control.act(db.current_tenant.get(), action, where, value, preview, confirmed)
 
 
+def outreach_rule(op: str, name: str, kind: str | None = None, rule: str | None = None, preview: bool = False):
+    import control
+    return control.rule(db.current_tenant.get(), op, name, kind, rule, preview)
+
+
 def campaign_settings(**kw):
     import control
     return control.settings(db.current_tenant.get(), **kw)
@@ -114,29 +119,41 @@ TOOLS = {
     "outreach": (outreach_action,
         "Do one thing to EVERY prospect matching `where`, however many. Returns matched / changed / skipped with reasons, what was sent or "
         "when it will be, and the campaign state afterwards. It may send REAL messages. Actions: start (uploaded, never-started prospects) | "
-        "pause | resume | instruct (value = what that prospect's agent should do or change; it acts on it now) | work_now | "
+        "pause | resume | research (look them up again; sends nothing) | instruct (value = what that prospect's agent should do or change; it acts on it now) | work_now | "
         "reschedule (value = ISO time) | set_status (value = active reopens, meeting, not_interested, completed, do_not_contact = permanent) | "
         "set_objective (value) | set_email (value; one prospect; reopens a bounced one) | clear_flag.",
-        _obj(["action", "where"], action={"type": "string", "enum": ["start", "pause", "resume", "instruct", "work_now", "reschedule",
+        _obj(["action", "where"], action={"type": "string", "enum": ["start", "pause", "resume", "research", "instruct", "work_now", "reschedule",
                                                                      "set_status", "set_objective", "set_email", "clear_flag"]},
              where={"type": "string", "description": "'all', or a SQL condition on prospects, e.g. status='active' and company ilike '%acme%', or "
                                                      "(select count(*) from touches t where t.prospect_id=p.id and t.direction='out')>=3"},
              value=STR, preview={"type": "boolean", "description": "only count who would be affected"},
              confirmed={"type": "boolean", "description": "the user agreed, after being told the number"})),
+    "outreach_rule": (outreach_rule,
+        "The client's own rules, checked by the system before every send. op set creates or replaces the rule with that name. Kinds: "
+        "hold = SQL condition on prospects p; those people get nothing while it is true. "
+        "stop = one SELECT returning true/false; when true the campaign pauses and the owner is alerted. "
+        "message = plain words; each draft is checked and not sent if it breaks it (approved facts and names, required or banned text, signature, subject or thread per step). "
+        "variant = a pitch to test; new people are split evenly and results show per variant. Examples: "
+        "left the company: p.research->'person'->>'at_listed_company'='no'. Same person listed twice, keep one (emails are already unique, so compare the researched profile, never the email): exists (select 1 from prospects q where "
+        "q.id<p.id and q.research->'person'->>'source'=p.research->'person'->>'source'). Bounces: select count(*) filter (where status='bounced') "
+        "> 0.05*count(*) and count(*)>=20 from prospects p where exists (select 1 from touches t where t.prospect_id=p.id and t.direction='out').",
+        _obj(["op", "name"], op={"type": "string", "enum": ["set", "enable", "disable", "delete"]}, name=STR,
+             kind={"type": "string", "enum": ["hold", "stop", "message", "variant"]}, rule=STR, preview=BOOL)),
     "campaign_settings": (campaign_settings,
-        "Change strategy-wide outreach settings; pass only what changes. Returns what changed and the campaign state afterwards.",
+        "Change strategy-wide outreach settings; pass only what changes. Returns what changed, which written requirements are still not enforced, "
+        "and the campaign state afterwards.",
         _obj([], paused={"type": "boolean", "description": "pause or resume the whole strategy"},
              sending_hours={"type": "object", "description": "enforced by the system: nobody gets a message outside them, and sends spread evenly inside them",
                             "properties": {"tz": {"type": "string", "description": "IANA, e.g. Africa/Cairo"}, "days": {"type": "array", "items": STR, "description": "Mon..Sun"},
                                            "start": {"type": "string", "description": "HH:MM"}, "end": STR}},
-             limits={"type": "object", "description": "email 1-500/day, linkedin (messages) 1-150/day, linkedin_invite 1-50/day, min_gap_hours 0.5-168, "
-                                                      "max_unanswered 1-15. Daily caps count across all of this user's strategies.",
+             limits={"type": "object", "description": "email 1-500/day, linkedin (messages) 1-150/day, linkedin_invite 1-50/day, min_gap_hours 0.5-720 (between messages to one person; 3 days = 72), "
+                                                      "max_unanswered 1-15 (messages per person without a reply). Daily caps count across all of this user's strategies.",
                      "properties": {"email": INT, "linkedin": INT, "linkedin_invite": INT, "min_gap_hours": {"type": "number"}, "max_unanswered": INT}},
              instructions={"type": "string", "description": "standing instructions for every prospect agent, FULL text; only to write them from scratch"},
              edit_instructions=_obj(["old_text", "new_text"], old_text={"type": "string", "description": "exact snippet to replace; empty = append new_text"}, new_text=STR),
              replan_now={"type": "boolean", "description": "wake everyone now to re-plan (may send); otherwise changes apply at each next check-in"},
              email_account={"type": "string", "description": "connected mailbox name to send from; '' = none"},
-             linkedin_account=STR, booking_url=STR)),
+             linkedin_account=STR, booking_url=STR, alert_webhook={"type": "string", "description": "Slack or Discord webhook URL for alerts; '' = none"})),
     "save": (save,
         "Write the strategy tables, assets (delete only) and dashboard_cards. op insert: rows. op update: id + values. op edit: id + column + "
         "old_text (exact, unique) + new_text; use it for any partial change to existing text or JSON. op delete: id, only when the user asked. "

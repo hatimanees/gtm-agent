@@ -604,6 +604,7 @@ const val = v => v==null || v==="" || (typeof v==="object" && !Object.keys(v).le
   : typeof v==="object" ? `<dl>${Object.entries(v).map(([k,x]) => { const h = val(x); return h ? `<dt>${esc(human(k))}</dt><dd>${h}</dd>` : ""; }).join("")}</dl>`
   : typeof v==="number" && v > 0 && v < 1 ? Math.round(v*100) + "%" : esc(v);
 const fld = (k, v) => { const h = val(v); return h ? `<div class="fld"><span class="label">${k}</span><div>${h}</div></div>` : ""; };
+const RULE_KIND = {hold:"Who is held back", stop:"When to stop", message:"Every message", variant:"Pitch being tested"};
 function renderPlaybook(d, pb){
   const live = r => r.status !== "archived", icps = d.icps.filter(live);
   const persona = x => `<div class="fld"><b style="font-weight:600">${esc(x.name)}</b>${x.role?` <span class="pill">${esc(human(x.role))}</span>`:""}${fld("Titles", x.titles)}${fld("Pains", x.pains)}${fld("Goals", x.goals)}${fld("Objections", x.objections)}</div>`;
@@ -614,7 +615,10 @@ function renderPlaybook(d, pb){
     <div class="card">${pb.instructions ? `<p style="white-space:pre-wrap">${esc(pb.instructions)}</p>` : `<p class="muted">None. The default sequence below applies. Example: tell the chat "email only, follow up every 3 days".</p>`}
       ${fld("Booking link", pb.booking_url ? `${pb.booking_url} (shared once a prospect is interested)` : "None set (add it in the Assets tab). The agent proposes times in plain words.")}
       ${fld("Objectives in use", pb.objectives.map(o => `${o.objective} (${o.n} prospect${o.n>1?"s":""})`))}</div>
-    <div class="sec-h"><h2>Default sequence</h2><span class="muted" style="font-size:12.5px">adapted per person, not a fixed drip</span></div>
+    <div class="sec-h"><h2>Your rules</h2><span class="muted" style="font-size:12.5px">checked by the system before every send; ask the agent in chat to add or change them</span></div>
+    ${pb.client_rules.length ? `<div class="card">${pb.client_rules.map(r => `<div class="fld"><b style="font-weight:600">${esc(r.name)}</b> <span class="pill">${esc(RULE_KIND[r.kind])}</span>${r.enabled ? "" : ` <span class="pill">off</span>`}<div class="muted" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.rule)}</div></div>`).join("")}</div>`
+      : `<div class="card"><p class="muted">None yet. Example: tell the chat "don't email people who have left the company, and stop if more than 5% bounce".</p></div>`}
+    <div class="sec-h"><h2>Default sequence</h2><span class="muted" style="font-size:12.5px">used only where your instructions, rules and limits leave it open</span></div>
     <div class="card"><ol class="seq">${pb.sequence.map(x => `<li>${esc(x)}</li>`).join("")}</ol>
       <details style="margin-top:12px"><summary>Every rule it is given (${pb.rules.length})</summary><ul style="margin-top:8px">${pb.rules.map(x => `<li>${esc(x)}</li>`).join("")}</ul></details></div>
     <div class="sec-h"><h2>Strategy</h2></div>

@@ -63,10 +63,18 @@ def world(monkeypatch):
     for cached in ("running", "listed"):
         if hasattr(getattr(unipile, cached, None), "cache_clear"):
             getattr(unipile, cached).cache_clear()
+    w.llm = {"violations": [], "gaps": []}  # what the reviewer and the enforcement check answer
+    w.asked = []
+
+    def llm(system, prompt, schema):
+        w.asked.append(prompt)
+        return {k: (v(prompt) if callable(v) else v) for k, v in w.llm.items()}
+    monkeypatch.setattr(outreach, "_llm", llm)
     monkeypatch.setattr(unipile, "call", call)
     monkeypatch.setattr(outreach, "_decide", decide)
     monkeypatch.setattr(outreach, "research", lambda p: outreach._set(p["id"], research={}))
-    monkeypatch.setattr(control.threading, "Thread", lambda target, daemon: NS(start=lambda: None))  # tests tick by hand
+    for mod in (control, agent):
+        monkeypatch.setattr(mod, "threading", NS(Thread=lambda target, daemon: NS(start=lambda: None)))  # tests tick by hand
     return w
 
 
@@ -290,6 +298,233 @@ def test_migration_from_the_live_schema(world):
     assert one(a)["status"] == "do_not_contact"
 
 
+# ---------------------------------------------------------------- the client's own rules
+
+LEFT = "p.research->'person'->>'at_listed_company'='no'"
+SAME = ("exists (select 1 from prospects q where q.id<p.id and q.research->'person'->>'source'=p.research->'person'->>'source')")
+BOUNCES = ("select count(*) filter (where status='bounced') > 0.05*count(*) and count(*)>=20 from prospects p "
+           "where exists (select 1 from touches t where t.prospect_id=p.id and t.direction='out')")
+
+
+def test_hold_rule_blocks_until_it_no_longer_applies(world):
+    gone, stays = add(world.tid, 2)
+    outreach._set(gone, research={"person": {"at_listed_company": "no"}})
+    r = control.rule(world.tid, "set", "Left the company", "hold", LEFT)
+    assert r["holds_now"] == 1 and r["campaign_now"]["rules"] == [{"kind": "hold", "name": "Left the company", "holding": 1}]
+    assert r["campaign_now"]["prospects"]["due_now"] == 1
+    outreach.tick()
+    assert [m["to"][0]["email"] for m in world.sent] == [one(stays)["email"]] and world.decisions == 1
+    assert "held by the rule" in outreach.step(gone, "forced")  # not even when asked directly
+    outreach._set(gone, reply_pending_at=outreach._now())
+    outreach.step(gone, "reply")
+    assert len(world.sent) == 2  # people who write to us are answered
+    outreach._set(gone, reply_pending_at=None, research={"person": {"at_listed_company": "yes"}})
+    assert outreach.held(world.tid) == {}
+
+
+def test_hold_rule_applies_to_what_research_just_found(world, monkeypatch):
+    p, = add(world.tid, status="new", research=None)
+    monkeypatch.setattr(outreach, "research", lambda x: outreach._set(x["id"], research={"person": {"at_listed_company": "no"}}))
+    control.rule(world.tid, "set", "left", "hold", LEFT)
+    outreach.tick()
+    assert world.sent == [] and world.decisions == 0 and one(p)["research"]
+
+
+def test_same_person_twice_gets_one_sequence(world):
+    ids = add(world.tid, 3, research={"person": {"source": "https://linkedin.com/in/x"}})
+    control.rule(world.tid, "set", "one row per person", "hold", SAME)
+    outreach.tick()
+    assert len(world.sent) == 1 and len(outreach.held(world.tid)) == 2 and min(ids) not in outreach.held(world.tid)
+
+
+def test_stop_rule_pauses_alerts_and_respects_a_resume(world):
+    ids = add(world.tid, 21, next_action_at=outreach._now() + dt.timedelta(days=9))
+    for i in ids:
+        touch(i, days=5)
+    control.rule(world.tid, "set", "bounces over 5%", "stop", BOUNCES)
+    due, = add(world.tid)
+    for i in ids[:2]:
+        outreach._set(i, status="bounced")
+    outreach.tick()
+    s = control.snapshot(world.tid)
+    assert any("bounces over 5%" in b for b in s["blockers"]) and not s["sending_now"]
+    assert [m["to"][0]["email"] for m in world.sent] == ["a@x.io"]  # nobody was written to, only the owner was told
+    control.settings(world.tid, paused=False, actor="user")
+    outreach.tick()
+    assert one(due)["email"] in [m["to"][0]["email"] for m in world.sent]  # resumed on purpose: not paused again at once
+    for i in ids[:2]:
+        outreach._set(i, status="active")
+    outreach.tick()
+    assert db.q("select fired_at f from gtm.outreach_rules")[0]["f"] is None  # armed again
+
+
+def test_message_rule_redrafts_once_then_refuses(world):
+    p, q = add(world.tid, 2)
+    control.rule(world.tid, "set", "approved numbers", "message", "Never claim more than 30%")
+    world.llm["violations"] = lambda prompt: [{"rule": "approved numbers", "why": "says 50%"}] if "50%" in prompt.split("ABOUT TO BE SENT")[-1] else []
+    drafts = iter([{"action": "email", "subject": "s", "text": "50% off"}, {"action": "email", "subject": "s", "text": "up to 30%"}])
+    real = outreach._decide
+    outreach._decide = lambda *a: {**real(*a), **next(drafts)}
+    outreach.step(p, "x")
+    assert [m["plain_text"] for m in world.sent] == ["up to 30%"]
+    outreach._decide = lambda *a: {**real(*a), "text": "50% off"}
+    assert "broke the client's rules" in outreach.step(q, "x")
+    assert "50% off" not in [m["plain_text"] for m in world.sent] and one(q)["flag_level"] == "action"
+    outreach._decide = lambda *a: {**real(*a), "text": "fine now"}
+    outreach.step(q, "x")
+    assert one(q)["flag_level"] is None  # solved: the flag goes away
+
+
+def test_a_broken_rule_stops_sending_instead_of_being_skipped(world):
+    for kind, bad in [("hold", "no_such_column = 1"), ("hold", "1=1); delete from prospects; --"), ("stop", "select 5"), ("stop", "select 'yes'"), ("nope", "x")]:
+        with pytest.raises(Exception):
+            control.rule(world.tid, "set", "r", kind, bad)
+    assert outreach.rules(world.tid) == []
+    p, r = add(world.tid, 2)
+    outreach._set(r, reply_pending_at=outreach._now())
+    db.q("insert into gtm.outreach_rules (tenant_id, kind, name, rule) values (%s,'hold','old','gone_column = 1')", (world.tid,))
+    outreach.tick()
+    assert one(p)["email"] not in [m["to"][0]["email"] for m in world.sent] and one(r)["email"] in [m["to"][0]["email"] for m in world.sent]
+    assert "can't be checked" in " ".join(control.snapshot(world.tid)["blockers"]) and "can't be checked" in outreach.step(p, "x")
+
+
+def test_rules_stay_inside_their_company(world):
+    add(world.other, 2)
+    control.rule(world.tid, "set", "everyone", "hold", "true or true")
+    assert outreach.held(world.other) == {} and outreach.held(world.tid) == {}
+    assert "error" in tools.call("save", {"table": "outreach_rules", "op": "insert", "rows": [{"kind": "hold", "name": "x", "rule": "true"}]})
+    assert '"n": 1' in tools.call("query", {"sql": "select count(*) n from outreach_rules"})
+
+
+def test_pitches_are_split_evenly_and_reported(world):
+    for n in ("ROI", "Speed"):
+        control.rule(world.tid, "set", n, "variant", f"lead with {n}")
+    ids = add(world.tid, 6)
+    outreach.tick()
+    touch(ids[0], direction="in")
+    got = {r["name"]: r for r in control.snapshot(world.tid)["rules"]}
+    assert (got["ROI"]["people"], got["Speed"]["people"]) == (3, 3) and got["ROI"]["replied"] + got["Speed"]["replied"] == 1
+    assert "lead with" in outreach._client_rules_prompt(one(ids[0]))
+    old, = add(world.tid)
+    touch(old, days=9)
+    outreach.step(old, "x")
+    assert one(old)["variant_id"] is None  # already in a conversation: not part of the test
+
+
+def test_gap_is_enforced_without_asking_the_model(world):
+    control.settings(world.tid, limits={"min_gap_hours": 72, "max_unanswered": 4})
+    p, = add(world.tid)
+    world.decide = {"action": "email", "subject": "s", "text": "t", "next_check_in_hours": 1}
+    outreach.step(p, "x")
+    assert one(p)["next_action_at"] > outreach._now() + dt.timedelta(hours=71)  # the model asked for 1 hour
+    n = world.decisions
+    assert outreach.step(p, "manager says now").startswith("waiting until") and world.decisions == n and len(world.sent) == 1
+    q, = add(world.tid)
+    touch(q, "linkedin_invite", days=0.1)
+    outreach.step(q, "they accepted")
+    assert len(world.sent) == 2  # a connection request is not a message
+
+
+def test_daily_cap_waits_for_tomorrow_without_the_model(world):
+    control.settings(world.tid, limits={"email": 1})
+    a, b = add(world.tid, 2)
+    outreach.step(a, "x"), outreach.step(b, "x")
+    assert len(world.sent) == 1 and world.decisions == 1 and one(b)["next_action_at"] > outreach._now()
+
+
+def test_written_requirements_that_nothing_enforces_are_reported(world):
+    world.llm["gaps"] = lambda prompt: [] if "72" in prompt else [{"requirement": "3-4 days apart", "problem": "contradicts", "fix": "limits.min_gap_hours 72"}]
+    r = control.settings(world.tid, instructions="Max 4 emails, 3-4 days apart")
+    assert r["not_enforced"][0]["requirement"] == "3-4 days apart" and any("3-4 days" in x for x in r["campaign_now"]["warnings"])
+    r = control.settings(world.tid, limits={"min_gap_hours": 72})
+    assert r["not_enforced"] == [] and not any("not enforced" in x for x in r["campaign_now"]["warnings"])
+
+
+def test_older_campaign_is_checked_on_resume(world):
+    db.q("update gtm.tenants set outreach_instructions='3 days apart', outreach_paused=true, rule_gaps=null where id=%s", (world.tid,))
+    assert "not checked yet" in control.snapshot(world.tid)["not_enforced"]
+    world.llm["gaps"] = [{"requirement": "3 days apart", "problem": "not_enforced", "fix": "limits.min_gap_hours 72"}]
+    assert control.settings(world.tid, paused=False)["not_enforced"][0]["requirement"] == "3 days apart"
+
+
+def test_prompt_follows_the_settings(world):
+    p = outreach._rules_text(world.tid)
+    assert "follow up the next day" in p["pace"] and "if your manager's instructions name hours" in p["timing"]
+    control.settings(world.tid, limits={"min_gap_hours": 72}, sending_hours={"tz": "Africa/Cairo", "days": ["Sun"], "start": "09:00", "end": "17:00"})
+    p = outreach._rules_text(world.tid)
+    assert "next day" not in p["pace"] and "72h" in p["pace"] and "Sun 09:00-17:00" in p["timing"]
+    text = outreach.SYSTEM.format(sender="s", company="c", **p)
+    assert "24/7" not in text and "never hold a message back" not in text and "next day" not in text
+
+
+def test_research_again_sends_nothing_and_works_while_paused(world, monkeypatch):
+    monkeypatch.setattr(outreach, "research", lambda x: outreach._set(x["id"], research={"v": 2}))
+    a, b = add(world.tid, 2, research={"v": 1}, paused=True)
+    control.settings(world.tid, paused=True)
+    assert control.act(world.tid, "research", "all")["changed"] == 2
+    outreach.tick()
+    assert [one(i)["research"] for i in (a, b)] == [{"v": 2}] * 2 and world.sent == [] and one(a)["research_requested_at"] is None
+
+    def bad(x):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(outreach, "research", bad)
+    control.act(world.tid, "research", "all"), outreach.tick()
+    assert one(a)["research"] == {"v": 2} and one(a)["research_requested_at"] is None and "boom" in one(a)["flag_reason"]
+
+
+def test_alerts_reach_the_owner_once_and_never_leak_the_webhook(world, monkeypatch):
+    posts = []
+    monkeypatch.setattr(outreach.httpx, "post", lambda url, json, timeout: posts.append((url, json["text"])) or NS(raise_for_status=lambda: None))
+    for bad in ("http://169.254.169.254/x", "https://evil.com/hooks.slack.com/", "https://hooks.slack.com.evil.com/x"):
+        with pytest.raises(ValueError):
+            control.settings(world.tid, alert_webhook=bad)
+    hook = "https://hooks.slack.com/services/T/B/SECRET"
+    r = control.settings(world.tid, alert_webhook=hook)
+    assert r["test_alert"] == "sent to the webhook" and posts[0][0] == hook
+    assert "SECRET" not in str(r) and "SECRET" not in str(db.q("select * from gtm.audit_log")) + str(db.q("select * from gtm.tenants"))
+    add(world.tid)
+    world.down = "inactive_subscription"
+    outreach._health.clear(), outreach.tick(), outreach.tick()
+    assert len(posts) == 2 and "subscription is inactive" in posts[1][1]
+
+
+def test_finished_sequences_do_not_flood_the_owner(world):
+    a, b = add(world.tid, 2)
+    world.decide = {"action": "none", "status": "completed", "flag_level": "done", "flag_reason": "no answer"}
+    outreach.step(a, "x")
+    assert world.sent == [] and one(a)["status"] == "completed" and one(a)["flag_reason"]
+    world.decide = {"action": "none", "status": "meeting", "flag_level": "done", "flag_reason": "booked"}
+    outreach.step(b, "x")
+    assert len(world.sent) == 1
+
+
+def test_failing_for_everyone_stops_the_round_and_alerts(world):
+    add(world.tid, 8)
+    world.send_error = RuntimeError("403 nope")
+    outreach.tick()
+    assert world.decisions == 3
+    assert db.q("select detail->>'key' k from gtm.audit_log where action='alert'")[0]["k"] == "errors"
+
+
+def test_two_jobs_is_not_leaving_and_titles_stay_with_their_company(monkeypatch, world):
+    monkeypatch.undo()
+    p, = add(world.tid, research=None)
+    monkeypatch.setattr(outreach, "health", lambda t: {"linkedin": "no account picked"})
+    monkeypatch.setattr(tools, "web_search", lambda *a, **k: [{"url": "u"}])
+    ident = {"person": {"candidate": 0, "title_at_listed_company": "Founder", "current_title": "Sales Manager", "current_company": "Other", "at_listed_company": "yes"},
+             "company": {"name": "Co", "domain": None, "location": None, "news_query": "q"}, "evidence": "e"}
+    monkeypatch.setattr(outreach, "_llm", lambda s, pr, sch: ident if "person" in sch["properties"] else {"news": []})
+    outreach.research(one(p))
+    assert one(p)["title"] == "Founder"
+    outreach._set(p, title="Sales Manager")  # the wrong title the old code stored
+    outreach.research(one(p))
+    assert one(p)["title"] == "Founder"
+    outreach._set(p, title="CEO", data={"Title": "CEO"})
+    outreach.research(one(p))
+    assert one(p)["title"] == "CEO"  # what the client uploaded wins
+    assert "NOT\n  evidence that they left" in outreach.IDENTIFY
+
+
 # ---------------------------------------------------------------- the chat loop
 
 def reply(text=None, calls=(), finish="STOP"):
@@ -332,7 +567,7 @@ def test_context_stays_small(world):
     import json
     decl = sum(len(json.dumps([n, d, s])) for n, (_, d, s) in tools.TOOLS.items())
     print("\nsystem", len(agent.SYSTEM), "schema", len(db.schema_text()), "tools", decl, "state", len(json.dumps(control.snapshot(world.tid), default=str)))
-    assert len(tools.TOOLS) <= 8 and decl < 7_400  # the 16 old tools took 7,400
+    assert len(tools.TOOLS) <= 8 and decl < 8_000
     assert "status{new|active" in db.schema_text()
 
 

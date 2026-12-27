@@ -229,12 +229,30 @@ create table if not exists gtm.audit_log (
 );
 create index if not exists audit_log_tenant_idx on gtm.audit_log (tenant_id);
 
+-- Client rules as data: the chat agent writes them (tools.py `outreach_rule`), the engine enforces them before every send.
+create table if not exists gtm.outreach_rules (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  kind text not null check (kind in ('hold','stop','message','variant')),
+  name text not null,
+  rule text not null,       -- hold: SQL condition on prospects p | stop: SELECT returning true/false | message, variant: plain words
+  enabled boolean not null default true,
+  fired_at timestamptz,     -- stop: when it paused the campaign; cleared once its condition is false again, which re-arms it
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+create unique index if not exists outreach_rules_name_uq on gtm.outreach_rules (tenant_id, lower(name));
+alter table gtm.prospects add column if not exists variant_id uuid references gtm.outreach_rules on delete set null;  -- the pitch this person is testing
+alter table gtm.prospects add column if not exists research_requested_at timestamptz;  -- research again (the old result stays in use until then)
+alter table gtm.tenants add column if not exists paused_reason text;    -- set when a stop rule paused the campaign; null = a person did
+alter table gtm.tenants add column if not exists alert_webhook_enc text; -- Slack/Discord webhook for alerts (Fernet-encrypted)
+alter table gtm.tenants add column if not exists rule_gaps jsonb;       -- requirements in the instructions that no setting or rule enforces
+
 -- What agent-written SQL can see: this tenant's rows only. The tenant is found by an unguessable key, so changing the setting
 -- can't reach another company. No credentials, sessions, chat or file contents here.
 alter table gtm.tenants add column if not exists card_key uuid not null default gen_random_uuid();
 do $$ declare t text; begin
   foreach t in array array['prospects','touches','company_profiles','competitors','knowledge','icps','personas','strategies',
-                           'asset_requests','assets','dashboard_cards','audit_log'] loop
+                           'asset_requests','assets','dashboard_cards','audit_log','outreach_rules'] loop
     execute format('create or replace view cards.%1$I with (security_barrier) as select * from gtm.%1$I where tenant_id = '
                    '(select id from gtm.tenants where card_key = nullif(current_setting(''cards.key'', true), '''')::uuid)', t);
     execute format('grant select on cards.%I to gtm_cards', t);

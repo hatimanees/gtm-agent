@@ -16,7 +16,7 @@ load_dotenv(Path(__file__).with_name(".env"), override=True)  # project override
 
 SCHEMA = "gtm"
 HIDDEN = {"tenants", "chats", "chat_messages", "asset_files", "users", "sessions", "unipile_keys"}  # agent never reads/writes these directly
-ENGINE_OWNED = {"prospects", "touches", "audit_log"}  # readable, but only the engine writes them (see control.act)
+ENGINE_OWNED = {"prospects", "touches", "audit_log", "outreach_rules"}  # readable, but only control.py and the engine write them
 READONLY_COLS = {"id", "tenant_id", "created_at", "updated_at"}
 
 current_tenant: contextvars.ContextVar[str] = contextvars.ContextVar("current_tenant")
@@ -117,7 +117,7 @@ def _writable(schema: dict, table: str, values: dict) -> dict:
 
 def _not_engine_owned(table: str) -> None:
     if table in ENGINE_OWNED:
-        raise ValueError(f"{table} is read-only here; use the outreach tool")
+        raise ValueError(f"{table} is read-only here; use the outreach / outreach_rule tools")
 
 
 def _t(table):

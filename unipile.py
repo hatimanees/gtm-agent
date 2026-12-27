@@ -30,6 +30,10 @@ def encrypt(key: str) -> str:
     return _fernet().encrypt(key.encode()).decode()
 
 
+def decrypt(enc: str) -> str:
+    return _fernet().decrypt(enc.encode()).decode()
+
+
 _KEYS = ("array(select json_build_object('id', k.id, 'enc', k.key_enc, 'label', k.label, 'webhook_error', k.webhook_error) "
          "from gtm.unipile_keys k where k.user_id = {uid} order by k.created_at)")
 
