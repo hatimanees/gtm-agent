@@ -242,6 +242,7 @@ create table if not exists gtm.outreach_rules (
 );
 create unique index if not exists outreach_rules_name_uq on gtm.outreach_rules (tenant_id, lower(name));
 alter table gtm.prospects add column if not exists variant_id uuid references gtm.outreach_rules on delete set null;  -- the pitch this person is testing
+alter table gtm.prospects add column if not exists thread_account text;  -- mailbox that holds last_email_id: message ids mean nothing in another one
 alter table gtm.prospects add column if not exists research_requested_at timestamptz;  -- research again (the old result stays in use until then)
 alter table gtm.tenants add column if not exists paused_reason text;    -- set when a stop rule paused the campaign; null = a person did
 alter table gtm.tenants add column if not exists alert_webhook_enc text; -- Slack/Discord webhook for alerts (Fernet-encrypted)

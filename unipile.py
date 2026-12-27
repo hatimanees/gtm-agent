@@ -61,10 +61,6 @@ def _cfg() -> dict:
     return r
 
 
-def decrypt(enc: str) -> str:
-    return _fernet().decrypt(enc.encode()).decode()
-
-
 def user_cfg(uid) -> dict:
     """A user's own integrations (the Integrations page): their keys, or the shared one if they're an admin."""
     rows = db.q(f"select {_KEYS.format(uid='u.id')} keys, is_admin shared_ok from gtm.users u where id=%s", (uid,))
@@ -238,6 +234,17 @@ def send_email(to: str, name: str | None, subject: str, text: str, reply_to_id: 
     if reply_to_id:
         body["reply_to_provider_id"] = reply_to_id
     return _as("email", "POST", "/emails/send", json=body).get("id")
+
+
+def email_exists(eid: str) -> bool:
+    """Is this message in the mailbox we send from now? Only a definite "not found" is a no; other errors are raised."""
+    try:
+        _as("email", "GET", f"/emails/{eid}")
+        return True
+    except RuntimeError as e:
+        if "resource_not_found" in str(e):
+            return False
+        raise
 
 
 def emails_from(addr: str, after: str, limit: int = 10) -> list[dict]:

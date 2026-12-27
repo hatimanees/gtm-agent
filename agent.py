@@ -78,7 +78,8 @@ Doing things:
   Who must not be written to -> outreach_rule hold. When to stop -> stop. What every message must or must never say, approved numbers and customer
   names, signature, subject or thread structure -> message. Pitches to compare -> variant. Tone, angle and what each step is about -> instructions.
 - Don't repeat an enforced value in the instructions, and remove text that contradicts one (edit_instructions).
-- After a change, read not_enforced in the result. Fix every item with a setting or rule in the same turn, or tell the user it is guidance only. Then tell the
+- When you finish, the system compares the instructions with what is enforced and sends you what is missing. Fix every item with a setting or rule in the
+  same turn, or tell the user it is guidance only. Then tell the
   user what is now enforced, with the real values from the result. Never say something is guaranteed unless limits or rules in CAMPAIGN NOW show it.
 - Set only rules the user asked for or agreed to; suggest others (people who left, duplicates, bounce and no-reply stops) before a first start.
 - Rules about who left, their role or duplicates rely on research. Not researched yet, or it looks wrong: outreach action research, then check.
@@ -240,7 +241,17 @@ def run(tenant_id: str, user_text: str, chat_id: str | None = None) -> dict:
             RUNNING.discard(tenant_id)
 
 
+def _check_rules(tid) -> list | str:
+    import control
+    token = control.pending_check.set(None)
+    try:
+        return control.check_gaps(tid)["not_enforced"]
+    finally:
+        control.pending_check.reset(token)
+
+
 def _run(tenant_id: str, user_text: str, chat_id: str | None) -> dict:
+    import control
     db.current_tenant.set(tenant_id)
     chat = _chat(tenant_id, chat_id)
     cid = chat["id"]
@@ -269,7 +280,8 @@ def _run(tenant_id: str, user_text: str, chat_id: str | None) -> dict:
             db.q("update gtm.chat_messages set content=%s, tools=%s where id=%s", (text, data, row))
 
     STOP.discard(tenant_id)
-    reply, retried = "", False
+    reply, retried, told = "", False, False
+    control.pending_check.set(unchecked := set())
     try:
         for _ in range(MAX_STEPS):
             if tenant_id in STOP:  # the user hit Stop; finished tool calls stay done
@@ -285,6 +297,16 @@ def _run(tenant_id: str, user_text: str, chat_id: str | None) -> dict:
                 if not reply and not retried:
                     retried = True
                     continue  # preview models sometimes return nothing; ask once more
+                if unchecked:  # rules or instructions changed in this turn: one check of the final state, not one per change
+                    unchecked.clear()
+                    missing = _check_rules(tenant_id)
+                    if missing and not told:
+                        told = True
+                        contents += [cand.content] if cand and cand.content else []
+                        contents.append(types.Content(role="user", parts=[types.Part(text="[automatic check, not from the user] The instructions still require this, "
+                                                      f"but nothing enforces it: {json.dumps(missing, ensure_ascii=False)}\nAdd the setting or rule now if the user asked for it, "
+                                                      "otherwise leave it as guidance. Then write your complete final answer to the user's message; they haven't seen your last one.")]))
+                        continue
                 if not reply:
                     reply = f"The model returned no answer ({why})." + (" The tool calls above did run." if trace else "") + " Please send that again."
                 elif why == "MAX_TOKENS":
@@ -303,6 +325,9 @@ def _run(tenant_id: str, user_text: str, chat_id: str | None) -> dict:
             reply = "(stopped after max steps; say 'continue' to resume)"
     except Exception as e:  # surface the real cause in chat instead of a blank 500
         reply = f"Error: {type(e).__name__}: {str(e)[:500]}" + (f"\n\n{len(trace)} tool call(s) had already run; say 'continue' to pick up from there." if trace else "")
+    if unchecked:  # stopped or failed midway: the changes made so far still get their check
+        _check_rules(tenant_id)
+    control.pending_check.set(None)
     store(reply)
     threading.Thread(target=lambda: summarize(cid, row), daemon=True).start()
     return {"reply": reply, "tools": trace, "chat_id": str(cid)}

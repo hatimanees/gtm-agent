@@ -50,9 +50,20 @@ def world(monkeypatch):
             if w.send_error:
                 raise w.send_error
             w.sent.append(kw["json"])
-            return {"id": f"e{len(w.sent)}"}
+            rid = kw["json"].get("reply_to_provider_id")
+            if rid and (path.split("/")[1], rid) not in w.mail:  # what Gmail really does
+                w.sent.pop()
+                raise RuntimeError('unipile POST -> 404: {"type":"provider/resource_not_found"}')
+            w.ids += 1
+            w.mail.add((path.split("/")[1], f"e{w.ids}"))
+            return {"id": f"e{w.ids}"}
         if path.endswith("/emails"):
             return {"data": [e for e in w.inbox if e["from"] == kw["params"]["from"]]}
+        if "/emails/" in path:
+            w.lookups += 1
+            if (path.split("/")[1], path.split("/")[-1]) in w.mail:
+                return {}
+            raise RuntimeError(w.lookup_error or 'unipile GET -> 404: {"type":"provider/resource_not_found"}')
         raise AssertionError(path)
 
     def decide(p, reason, text, can, notes):
@@ -63,6 +74,7 @@ def world(monkeypatch):
     for cached in ("running", "listed"):
         if hasattr(getattr(unipile, cached, None), "cache_clear"):
             getattr(unipile, cached).cache_clear()
+    w.mail, w.lookups, w.lookup_error, w.ids = set(), 0, None, 0  # (account, message id) that exist
     w.llm = {"violations": [], "gaps": []}  # what the reviewer and the enforcement check answer
     w.asked = []
 
@@ -301,7 +313,8 @@ def test_migration_from_the_live_schema(world):
 # ---------------------------------------------------------------- the client's own rules
 
 LEFT = "p.research->'person'->>'at_listed_company'='no'"
-SAME = ("exists (select 1 from prospects q where q.id<p.id and q.research->'person'->>'source'=p.research->'person'->>'source')")
+SAME = ("exists (select 1 from prospects q where q.id<p.id and q.status<>'bounced' and coalesce(q.research->'person'->>'at_listed_company','')<>'no' "
+        "and q.research->'person'->>'source'=p.research->'person'->>'source')")
 BOUNCES = ("select count(*) filter (where status='bounced') > 0.05*count(*) and count(*)>=20 from prospects p "
            "where exists (select 1 from touches t where t.prospect_id=p.id and t.direction='out')")
 
@@ -335,6 +348,16 @@ def test_same_person_twice_gets_one_sequence(world):
     control.rule(world.tid, "set", "one row per person", "hold", SAME)
     outreach.tick()
     assert len(world.sent) == 1 and len(outreach.held(world.tid)) == 2 and min(ids) not in outreach.held(world.tid)
+
+
+def test_duplicate_with_a_dead_first_address_is_still_contacted(world):
+    a, b = sorted(add(world.tid, 2, research={"person": {"source": "https://linkedin.com/in/x"}}))
+    control.rule(world.tid, "set", "one row per person", "hold", SAME)
+    assert list(outreach.held(world.tid)) == [b]
+    outreach._set(a, status="bounced")
+    assert outreach.held(world.tid) == {}
+    control.rule(world.tid, "set", "all", "hold", "p.id is not null")
+    assert next(r["holding"] for r in control.snapshot(world.tid)["rules"] if r["name"] == "all") == 1  # the bounced one isn't waiting
 
 
 def test_stop_rule_pauses_alerts_and_respects_a_resume(world):
@@ -373,6 +396,24 @@ def test_message_rule_redrafts_once_then_refuses(world):
     outreach._decide = lambda *a: {**real(*a), "text": "fine now"}
     outreach.step(q, "x")
     assert one(q)["flag_level"] is None  # solved: the flag goes away
+
+
+def test_one_bad_rule_alerts_once_not_per_person(world):
+    ids = add(world.tid, 3)
+    control.rule(world.tid, "set", "strict", "message", "x")
+    world.llm["violations"] = [{"rule": "strict", "why": "y"}]
+    for i in ids:
+        outreach.step(i, "x")
+    assert len(world.sent) == 1 and all(one(i)["flag_level"] == "action" for i in ids)
+
+
+def test_reviewer_does_not_see_the_re_prefix(world):
+    p, = _emailed(world)
+    control.rule(world.tid, "set", "threads", "message", "1 and 2 share a subject")
+    world.asked.clear()
+    outreach.step(p, "x")
+    shown = world.asked[-1].split("ABOUT TO BE SENT")[-1]
+    assert '"subject": "first"' in shown and "same thread" in shown and world.sent[0]["subject"] == "Re: first"
 
 
 def test_a_broken_rule_stops_sending_instead_of_being_skipped(world):
@@ -498,6 +539,78 @@ def test_finished_sequences_do_not_flood_the_owner(world):
     assert len(world.sent) == 1
 
 
+def _emailed(world, n=1):
+    """People who already got an email from the mailbox in use, long enough ago for the next one."""
+    ids = add(world.tid, n)
+    world.decide = {"action": "email", "subject": "first", "text": "t"}
+    for i in ids:
+        outreach.step(i, "x")
+    db.q("update gtm.touches set created_at = created_at - interval '9 days'")
+    world.sent.clear()
+    return ids
+
+
+def _switch(world, new="NEWBOX"):
+    world.accounts = [*world.accounts, {"id": new, "provider": "google", "status": "running", "name": "new"}]
+    unipile.listed.cache_clear(), outreach._health.clear()
+    control.settings(world.tid, email_account=new)
+
+
+def test_same_mailbox_keeps_the_thread_without_extra_calls(world):
+    p, = _emailed(world)
+    outreach.step(p, "x")
+    assert world.sent[0]["subject"] == "Re: first" and world.sent[0]["reply_to_provider_id"] and world.lookups == 0
+
+
+def test_same_subject_always_means_the_same_thread(world):
+    p, q = _emailed(world, 2)
+    world.decide = {"action": "email", "subject": "re: First ", "text": "t", "new_thread": True}
+    outreach.step(p, "x")
+    assert world.sent[0]["subject"] == "Re: first" and world.sent[0]["reply_to_provider_id"]
+    world.decide = {"action": "email", "subject": "other", "text": "t", "new_thread": True}
+    outreach.step(q, "x")
+    assert world.sent[1]["subject"] == "other" and "reply_to_provider_id" not in world.sent[1]
+
+
+def test_new_mailbox_starts_a_new_thread_once(world):
+    p, q = _emailed(world, 2)
+    _switch(world)
+    world.decide = {"action": "email", "subject": "Re: second", "text": "t"}
+    outreach.step(p, "x")
+    assert world.sent[0]["subject"] == "second" and "reply_to_provider_id" not in world.sent[0]  # no fake Re:
+    assert "different mailbox" in outreach._timeline(one(p))[0] and one(p)["thread_account"] == "NEWBOX"
+    db.q("update gtm.touches set created_at = created_at - interval '9 days'")
+    outreach.step(p, "x")
+    assert world.sent[1]["subject"] == "Re: second" and world.sent[1]["reply_to_provider_id"] and world.lookups == 1  # threads work again
+    assert len(outreach._unanswered(outreach._timeline(one(p))[1])) == 3  # emails from the old mailbox still count
+    outreach._set(q, next_action_at=outreach._now())
+    outreach.tick()
+    assert one(q)["email"] in [m["to"][0]["email"] for m in world.sent]
+
+
+def test_reconnected_same_mailbox_keeps_the_thread(world):
+    p, = _emailed(world)
+    world.mail |= {("NEWBOX", i) for _, i in world.mail}  # same Gmail under a new account id
+    _switch(world)
+    outreach.step(p, "x")
+    assert world.sent[0]["subject"] == "Re: first" and one(p)["thread_account"] == "NEWBOX"
+
+
+def test_unsure_about_the_thread_never_drops_it(world):
+    p, = _emailed(world)
+    _switch(world)
+    world.lookup_error = "unipile GET -> 500: oops"
+    outreach.step(p, "x")
+    assert world.sent == [] and one(p)["last_email_id"] and one(p)["email_subject"] == "first"
+
+
+def test_threads_from_before_this_column_are_checked(world):
+    p, = _emailed(world)
+    outreach._set(p, thread_account=None)
+    outreach.step(p, "x")
+    assert world.sent[0]["subject"] == "Re: first" and world.lookups == 1
+
+
 def test_failing_for_everyone_stops_the_round_and_alerts(world):
     add(world.tid, 8)
     world.send_error = RuntimeError("403 nope")
@@ -552,6 +665,63 @@ def test_every_model_call_sees_fresh_numbers(world, monkeypatch):
     assert '"uploaded_not_started": 280' in seen[0] and '"being_worked": 280' in seen[1] and r["reply"] == "Started 280."
     m = db.q("select content, tools from gtm.chat_messages where role='assistant' order by id desc limit 1")[0]
     assert m["content"] == "Started 280." and m["tools"][0]["tool"] == "outreach"
+
+
+RULE = ("outreach_rule", {"op": "set", "kind": "message", "name": "a", "rule": "no price"})
+
+
+def _gap_checks(world):
+    return sum("INSTRUCTIONS:" in p for p in world.asked)
+
+
+def test_rules_changed_in_one_turn_are_checked_once_at_the_end(world, monkeypatch):
+    control.settings(world.tid, instructions="No price. Sign as Bo.")
+    world.asked.clear()
+    more = [("outreach_rule", {**RULE[1], "name": n}) for n in "bcd"]
+    script(monkeypatch, reply(calls=[RULE, *more]), reply("All set."))
+    assert agent.run(world.tid, "set rules")["reply"] == "All set." and _gap_checks(world) == 1
+    script(monkeypatch, reply("Hello"))
+    agent.run(world.tid, "hi")
+    assert _gap_checks(world) == 1  # nothing changed: nothing to check
+
+
+def test_missing_rule_is_handed_back_to_the_agent_once(world, monkeypatch):
+    control.settings(world.tid, instructions="No price. Sign as Bo.")
+    world.asked.clear()
+    world.llm["gaps"] = lambda p: [] if "signature" in p.split("INSTRUCTIONS:")[0] else [{"requirement": "Sign as Bo", "problem": "not_enforced", "fix": "message"}]
+    sign = ("outreach_rule", {**RULE[1], "name": "signature", "rule": "Sign as Bo"})
+    script(monkeypatch, reply(calls=[RULE]), reply("Done?"), reply(calls=[sign]), reply("Now done."))
+    assert agent.run(world.tid, "set rules")["reply"] == "Now done." and control.snapshot(world.tid)["not_enforced"] == []
+    world.llm["gaps"] = [{"requirement": "x", "problem": "not_enforced", "fix": "y"}]  # can't be satisfied: must not loop
+    script(monkeypatch, reply(calls=[RULE]), reply("one"), reply(calls=[RULE]), reply("Guidance only."))
+    assert agent.run(world.tid, "again")["reply"] == "Guidance only."
+
+
+def test_interrupted_turn_still_checks_what_it_changed(world, monkeypatch):
+    control.settings(world.tid, instructions="No price")
+    world.asked.clear()
+    script(monkeypatch, reply(calls=[RULE]), RuntimeError("503"))
+    assert "Error" in agent.run(world.tid, "set rules")["reply"] and _gap_checks(world) == 1
+    control.rule(world.tid, "set", "z", "message", "outside a chat it is checked at once")
+    assert _gap_checks(world) == 2
+
+
+def test_stop_rule_that_is_already_true_warns_and_can_count_from_now(world):
+    ids = add(world.tid, 21, next_action_at=outreach._now() + dt.timedelta(days=9))
+    for i in ids:
+        touch(i, days=5)
+    db.q("update gtm.prospects set status='bounced' where id = any(%s::uuid[])", ([str(i) for i in ids[:5]],))
+    r = control.rule(world.tid, "set", "bounces", "stop", BOUNCES)
+    assert r["true_right_now"] and "t.created_at > '" in r["warning"] and any("already true" in x for x in r["campaign_now"]["warnings"])
+    since = r["warning"].split("t.created_at > '")[1].split("'")[0]
+    r = control.rule(world.tid, "set", "bounces", "stop", BOUNCES.replace("t.direction='out'", f"t.direction='out' and t.created_at > '{since}'"))
+    assert not r["true_right_now"] and "warning" not in r and not any("already true" in x for x in r["campaign_now"]["warnings"])
+    outreach.tick()
+    assert not db.q("select outreach_paused p from gtm.tenants where id=%s", (world.tid,))[0]["p"]
+    for i in add(world.tid, 21, status="bounced"):
+        touch(i, days=-0.001)
+    outreach.tick()
+    assert db.q("select outreach_paused p from gtm.tenants where id=%s", (world.tid,))[0]["p"]  # new bounces still stop it
 
 
 def test_failed_and_empty_turns_are_recoverable(world, monkeypatch):

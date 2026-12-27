@@ -1,6 +1,7 @@
 """What the chat agent (and the console) can see and do about a live campaign.
 Numbers are always computed from the database here, and bulk actions pick their targets in SQL, so nothing depends on
 how many rows a model can read or copy."""
+import contextvars
 import datetime as dt
 import json
 import re
@@ -105,10 +106,17 @@ def snapshot(tid) -> dict:
     if gaps:
         warnings.append("In the instructions but not enforced: " + "; ".join(g["requirement"] for g in gaps))
     counts = {}
-    for name in hold.values():
+    live = {r["id"] for r in db.q("select id from gtm.prospects where id = any(%s) and status in ('new','active','engaged')", (list(hold),))}
+    for name in (n for i, n in hold.items() if i in live):
         counts[name] = counts.get(name, 0) + 1
     rules = [{"kind": r["kind"], "name": r["name"], **({"holding": counts.get(r["name"], 0)} if r["kind"] == "hold" else {}),
               **({"fired": fmt(r["fired_at"])} if r["fired_at"] else {})} for r in outreach.rules(tid)]
+    for r in outreach.rules(tid, "stop"):
+        try:
+            if not r["fired_at"] and db.card_value(tid, r["rule"]):
+                warnings.append(f"the stop rule '{r['name']}' is already true: the campaign will pause itself at the next check")
+        except Exception as e:
+            blockers.append(f"the rule '{r['name']}' can't be checked, so nothing is sent until it is fixed ({str(e)[:150]})")
     if any(r["kind"] == "variant" for r in rules):
         by = {r["name"]: r for r in db.q("""select v.name, count(distinct p.id) people,
                      count(distinct p.id) filter (where exists (select 1 from gtm.touches t where t.prospect_id=p.id and t.direction='in')) replied,
@@ -262,6 +270,10 @@ def rule(tid, op: str, name: str, kind: str | None = None, rule: str | None = No
             if total != 1 or len(rows[0]) != 1 or not isinstance(next(iter(rows[0].values())), (bool, type(None))):
                 raise ValueError("a stop rule is one SELECT returning exactly one true/false value, e.g. select count(*) >= 100 from ...")
             out["true_right_now"] = bool(next(iter(rows[0].values())))
+            if out["true_right_now"]:
+                out["warning"] = (f"It is already true because of past results, so the campaign would pause itself right after a resume. If the user wants it "
+                                  f"to count from now on, save it again counting only people with an outgoing touch with t.created_at > '{outreach._now():%Y-%m-%d %H:%M%z}' "
+                                  "(and only replies after that). Tell the user which one is set.")
         if preview:
             return {**out, "note": "preview only, nothing was saved"}
         # changing or re-enabling a rule re-arms it
@@ -282,7 +294,7 @@ forget or misjudge them; only the ENFORCED part is guaranteed. List each require
 Only these kinds of requirement count: when messages may go out, spacing, how many per day or per person, who must not be contacted, when to
 stop, exact things every message must or must never contain, and subject line or thread structure. Tone, angle, positioning, examples and
 the content of each step are guidance: never list them. A stricter enforced value is not a contradiction. A range (3-4 days) is covered by a
-minimum gap equal to its lower end. Spreading sends over the day is covered by sending hours. An email-only campaign is covered when only a
+minimum gap equal to its lower end. Messages are always plain text without HTML or images: that is covered. Spreading sends over the day is covered by sending hours. An email-only campaign is covered when only a
 mailbox is connected. Nothing missing: empty list."""
 
 GAPS_SCHEMA = {"type": "object", "properties": {"gaps": {"type": "array", "items": {"type": "object", "properties": {
@@ -291,8 +303,14 @@ GAPS_SCHEMA = {"type": "object", "properties": {"gaps": {"type": "array", "items
     "required": ["requirement", "problem", "fix"]}}}, "required": ["gaps"]}
 
 
+pending_check = contextvars.ContextVar("pending_check", default=None)  # a set during a chat turn: tenants to check once, at its end
+
+
 def check_gaps(tid) -> dict:
     """Which written requirements are only words? Stored, so the dashboard and every later chat turn keep showing them."""
+    if (later := pending_check.get()) is not None:
+        later.add(tid)
+        return {"not_enforced": "checked once, after your last change in this turn"}
     text = outreach._instructions(tid)
     try:
         if not text:

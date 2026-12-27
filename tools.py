@@ -135,8 +135,9 @@ TOOLS = {
         "message = plain words; each draft is checked and not sent if it breaks it (approved facts and names, required or banned text, signature, subject or thread per step). "
         "variant = a pitch to test; new people are split evenly and results show per variant. Examples: "
         "left the company: p.research->'person'->>'at_listed_company'='no'. Same person listed twice, keep one (emails are already unique, so compare the researched profile, never the email): exists (select 1 from prospects q where "
-        "q.id<p.id and q.research->'person'->>'source'=p.research->'person'->>'source'). Bounces: select count(*) filter (where status='bounced') "
-        "> 0.05*count(*) and count(*)>=20 from prospects p where exists (select 1 from touches t where t.prospect_id=p.id and t.direction='out').",
+        "q.id<p.id and q.status<>'bounced' and coalesce(q.research->'person'->>'at_listed_company','')<>'no' and q.research->'person'->>'source'=p.research->'person'->>'source'). Bounces: select count(*) filter (where status='bounced') "
+        "> 0.05*count(*) and count(*)>=20 from prospects p where exists (select 1 from touches t where t.prospect_id=p.id and t.direction='out'). "
+        "No replies: select count(distinct prospect_id) filter (where direction='out')>=100 and count(*) filter (where direction='in')=0 from touches.",
         _obj(["op", "name"], op={"type": "string", "enum": ["set", "enable", "disable", "delete"]}, name=STR,
              kind={"type": "string", "enum": ["hold", "stop", "message", "variant"]}, rule=STR, preview=BOOL)),
     "campaign_settings": (campaign_settings,
