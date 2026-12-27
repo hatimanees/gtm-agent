@@ -302,7 +302,9 @@ def _superseded(uid, key: str, ids: set) -> str | None:
             theirs = {a["id"] for a in unipile.listed.__wrapped__(k)}
         except Exception:  # unreadable or revoked key: can't tell, leave it alone
             continue
-        if k == key or (theirs and theirs <= ids):
+        # keys read <id>.app_<workspace>.<secret>; with no accounts yet, the workspace is what ties two keys together
+        same_app = "." in key and k.split(".")[1:2] == key.split(".")[1:2]
+        if k == key or (theirs <= ids and (theirs or same_app)):
             return r["id"]
     return None
 
