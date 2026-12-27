@@ -16,6 +16,14 @@ import db
 
 BASE = "https://api.unipile.com/v2"
 KINDS = ("linkedin", "email")
+# Every event type in the v2 spec: our endpoint subscribes to all of them; outreach.on_webhook picks what to act on.
+EVENTS = """account.status.disconnected account.status.running account.status.errored account.status.degraded account.status.partial
+account.locked account.unlocked account.add account.reconnect account.remove
+account.initial_sync.running account.initial_sync.failed account.initial_sync.completed
+message.new message.update message.delete message.receipt.read message.receipt.delivery message.reaction.new message.reaction.delete
+chat.delete chat.update email.new email.new.bounce email.update email.delete email.draft.new email.draft.delete
+email.folder.create email.folder.update email.folder.delete calendar.create calendar.update calendar.delete
+calendar.event.new calendar.event.update calendar.event.delete tracking.open tracking.click relation.new follower.new blocked.new""".split()
 _http = httpx.Client(timeout=60)
 
 
@@ -49,6 +57,10 @@ def _cfg() -> dict:
     return r
 
 
+def decrypt(enc: str) -> str:
+    return _fernet().decrypt(enc.encode()).decode()
+
+
 def user_cfg(uid) -> dict:
     """A user's own integrations (the Integrations page): their keys, or the shared one if they're an admin."""
     rows = db.q(f"select {_KEYS.format(uid='u.id')} keys, is_admin shared_ok from gtm.users u where id=%s", (uid,))
@@ -57,7 +69,7 @@ def user_cfg(uid) -> dict:
 
 def _keys(cfg: dict) -> list[tuple]:
     """[(key row, api key)]. Admins with no key of their own fall back to the shared one."""
-    ks = [(k, _fernet().decrypt(k["enc"].encode()).decode()) for k in cfg.get("keys") or []]
+    ks = [(k, decrypt(k["enc"])) for k in cfg.get("keys") or []]
     if ks:
         return ks
     if cfg and not cfg.get("shared_ok"):  # open sign-up: only admins may send from the shared accounts
@@ -72,6 +84,8 @@ def _key(cfg: dict) -> str:
 def call(method: str, path: str, key: str | None = None, **kw):
     r = _http.request(method, BASE + path, headers={"X-API-KEY": key or _key(_cfg()),
                                                     "accept": "application/json"}, **kw)
+    if r.status_code == 403 and "inactive_subscription" in r.text:
+        raise RuntimeError("This Unipile workspace has no active subscription. Activate it at dashboard.unipile.com, then reload.")
     if r.status_code >= 400:
         raise RuntimeError(f"unipile {method} {path} -> {r.status_code}: {r.text[:400]}")
     return r.json() if r.content else {}
@@ -82,9 +96,14 @@ def _kind(a: dict) -> str | None:
 
 
 @functools.lru_cache(maxsize=64)
+def listed(key: str) -> tuple:
+    """Every account behind one API key, whatever its status (cached; settings() and account.* webhooks refresh)."""
+    # ponytail: first 100 only; paginate with offset once a workspace holds more.
+    return tuple(call("GET", "/accounts", key=key, params={"limit": 100})["data"])
+
+
 def running(key: str) -> tuple:
-    """Connected, running accounts behind one API key (cached; settings() refreshes)."""
-    return tuple(a for a in call("GET", "/accounts", key=key)["data"] if a.get("status") == "running")
+    return tuple(a for a in listed(key) if a.get("status") == "running")
 
 
 def _all(cfg: dict) -> list[dict]:
@@ -125,12 +144,12 @@ def settings(cfg: dict | None = None) -> dict:
     except Exception as e:
         out["error"] = str(e)[:300]
         return out
-    running.cache_clear()
+    listed.cache_clear()
     for row, key in pairs:
         k = {"id": row["id"], "label": row.get("label"), "hint": "..." + key[-4:], "webhook_error": row.get("webhook_error"), "error": None}
         try:
-            k["accounts"] = [{"id": a["id"], "kind": _kind(a), "provider": a["provider"], "name": a.get("name")}
-                             for a in running(key) if _kind(a)]
+            k["accounts"] = [{"id": a["id"], "kind": _kind(a), "provider": a["provider"], "name": a.get("name"), "status": a.get("status")}
+                             for a in listed(key) if _kind(a)]
         except Exception as e:
             k["accounts"], k["error"] = [], str(e)[:300]
         out["accounts"] += k["accounts"]
@@ -158,11 +177,12 @@ def _as(kind: str, method: str, path: str, **kw):
     return call(method, f"/{aid}{path}", key=key, **kw)
 
 
-def connect_link(key: str, kind: str, redirect: str) -> str:
-    """Unipile's hosted sign-in, so a user adds a LinkedIn account or mailbox to their own Unipile without leaving us."""
+def connect_link(key: str, kind: str, redirect: str, account_id: str | None = None) -> str:
+    """Unipile's hosted sign-in, so a user adds (or, with account_id, reconnects) an account without opening Unipile's dashboard."""
     exp = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     providers = ["linkedin"] if kind == "linkedin" else ["google", "outlook", "imap"]
-    return call("POST", "/auth/link", key=key, json={"expires_on": exp, "redirect_uri": redirect, "providers": providers})["link"]
+    target = {"account_id": account_id} if account_id else {"providers": providers}  # the API takes one or the other
+    return call("POST", "/auth/link", key=key, json={"expires_on": exp, "redirect_uri": redirect, **target})["link"]
 
 
 def li_public_id(url: str) -> str | None:
@@ -221,13 +241,26 @@ def emails_from(addr: str, after: str, limit: int = 10) -> list[dict]:
 
 
 def ensure_webhook(url: str, key: str | None = None):
-    """Register (once) the webhook that wakes the agent on replies, acceptances and bounces."""
-    events = ["message.new", "email.new", "email.new.bounce", "relation.new"]
-    existing = call("GET", "/webhooks/endpoints/", key=key).get("data") or []
-    if any(w.get("url") == url for w in existing):
+    """Make sure our endpoint exists under this key, is enabled and gets every event. Needs a Service (or scoped) key."""
+    w = _endpoint(url, key)
+    if not w:
+        call("POST", "/webhooks/endpoints/", key=key, json={"url": url, "trigger_events": EVENTS, "description": "gtm-agent outreach"})
+        return "created"
+    if set(EVENTS) <= set(w.get("trigger_events") or []) and w.get("enabled", True):
         return "exists"
-    call("POST", "/webhooks/endpoints/", key=key, json={"url": url, "trigger_events": events, "description": "gtm-agent outreach"})
-    return "created"
+    call("PATCH", f"/webhooks/endpoints/{w['id']}", key=key, json={"trigger_events": EVENTS, "enabled": True})
+    return "updated"
+
+
+def _endpoint(url: str, key: str | None) -> dict | None:
+    existing = call("GET", "/webhooks/endpoints/", key=key, params={"limit": 100}).get("data") or []
+    return next((w for w in existing if w.get("url") == url), None)
+
+
+def drop_webhook(url: str, key: str):
+    w = _endpoint(url, key)
+    if w:
+        call("DELETE", f"/webhooks/endpoints/{w['id']}", key=key)
 
 
 if __name__ == "__main__":
@@ -239,6 +272,15 @@ if __name__ == "__main__":
     assert _pick([li1, li2, gm], {"unipile_email_account": "G"}) == {"email": gm}
     assert _pick([li1, li2, gm], {"unipile_linkedin_account": "L2"})["linkedin"] == li2
     assert "linkedin" not in _pick([li1, gm], {"unipile_linkedin_account": "gone"})  # never falls back to someone else's account
+    sent, w, real = [], {"id": "we_1", "url": "u", "enabled": True, "trigger_events": ["message.new"]}, call
+    found = []
+    call = lambda m, p, key=None, **kw: {"data": found} if m == "GET" else sent.append((m, p, kw.get("json"))) or {}
+    assert ensure_webhook("u") == "created" and sent[-1][2]["trigger_events"] == EVENTS
+    found = [w]
+    assert ensure_webhook("u") == "updated" and sent[-1][:2] == ("PATCH", "/webhooks/endpoints/we_1")  # old 4-event endpoints upgrade
+    found = [{**w, "trigger_events": EVENTS}]
+    assert ensure_webhook("u") == "exists" and len(sent) == 2
+    call = real
     assert li_public_id("https://www.linkedin.com/in/mohd-saayem/") == "mohd-saayem"
     assert li_public_id("linkedin.com/in/j%C3%B6rg?trk=x") == "jörg"
     assert li_public_id("https://example.com") is None
