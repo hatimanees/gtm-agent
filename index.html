@@ -435,17 +435,17 @@ function renderUnipile(s, msg=""){
   };
 }
 
-function showIntg(on, msg=""){
+function showIntg(on, msg="", err=""){
   document.body.classList.toggle("intg", on); $("intgBtn").classList.toggle("on", on);
-  if(on){ document.querySelectorAll("#cos .co").forEach(b => b.classList.remove("on")); loadIntg(msg); }
+  if(on){ document.querySelectorAll("#cos .co").forEach(b => b.classList.remove("on")); loadIntg(msg, err); }
   else if(location.hash) history.replaceState(null, "", location.pathname);
 }
 $("intgBtn").onclick = () => showIntg(true);
-async function loadIntg(msg=""){
+async function loadIntg(msg="", err=""){
   $("intgBody").innerHTML = `<h1>Integrations</h1><p>Loading…</p>`;
-  try { renderIntg(await api("/api/integrations"), msg); } catch(err){ $("intgBody").innerHTML = `<h1>Integrations</h1><p class="auth-err">${esc(err.message)}</p>`; }
+  try { renderIntg(await api("/api/integrations"), msg, err); } catch(err){ $("intgBody").innerHTML = `<h1>Integrations</h1><p class="auth-err">${esc(err.message)}</p>`; }
 }
-function renderIntg(s, msg=""){
+function renderIntg(s, msg="", err=""){
   const on = s.keys.some(k => !k.error), keyName = id => { const k = s.keys.find(k => k.id === id); return k ? (k.label || "Key " + k.hint) : ""; };
   const owner = a => s.keys.find(k => k.accounts.some(x => x.id === a.id));
   const list = kind => { const a = s.accounts.filter(a=>a.kind===kind);
@@ -468,6 +468,7 @@ function renderIntg(s, msg=""){
         <div class="row" style="margin-top:8px"><button class="btn sm" data-retry="${esc(k.id)}">Try again</button></div>` : ""}
     </div>`;
   $("intgBody").innerHTML = `<h1>Integrations</h1><p>Connect the accounts your strategies send from. Each strategy then picks which ones to use on its Outreach tab.</p>
+    ${err ? `<div class="card" role="alert"><h3>Account not connected</h3><p class="auth-err" style="margin-top:4px">${esc(err)}</p></div>` : ""}
     <div class="card"><div class="prov"><span class="tile" style="background:#0b0b0c">U</span>
       <div style="flex:1;min-width:0"><h3>Unipile</h3><div class="muted" style="font-size:12.5px">Powers LinkedIn and email sending. Paste a Service Key (Unipile dashboard, API Keys, Service Keys). Live events are set up for you.</div></div>
       <span class="pill ${on ? "f-done" : ""}">${s.keys.length ? s.keys.length + " connected" : "Not connected"}</span></div>
@@ -688,6 +689,12 @@ $("authForm").onsubmit = async e => {
   finally { $("aBtn").disabled = false; }
 };
 $("signOut").onclick = async () => { await json("/api/auth/logout", {}); tid = null; tenants = []; signedOut(); };
+function signInError(q){  // Unipile sends error_type / error_title / error_detail back on the redirect
+  const title = q.get("error_title"), detail = q.get("error_detail") || "", who = detail.match(/Provider ID: (\S+@\S+)/);
+  if(!title) return "";
+  if(detail.includes("free_trial_used")) return `Unipile won't link ${who ? who[1] : "this account"} because it was already used in an earlier Unipile free trial. Upgrade this Unipile workspace to a paid plan, or ask Unipile support to unblock the account, then connect again.`;
+  return "Unipile: " + title + (detail ? ". " + detail : "");
+}
 async function start(){
   let me; try { me = await api("/api/me"); } catch { return; }
   document.body.classList.remove("out");
@@ -695,7 +702,8 @@ async function start(){
   tid = localStorage.tid; loadTenants();
   if(location.href.includes("integrations")){  // back from Unipile's hosted sign-in
     const q = new URLSearchParams(location.search + "&" + location.hash.split("?")[1]);
-    showIntg(true, q.get("error_title") ? "Unipile: " + q.get("error_title") : q.get("account_id") ? "Account connected. Pick it on a strategy's Outreach tab." : "");
+    history.replaceState(null, "", location.pathname + "#integrations");  // a reload must not repeat an old result
+    showIntg(true, q.get("account_id") ? "Account connected. Pick it on a strategy's Outreach tab." : "", signInError(q));
   }
 }
 grow(); start();
