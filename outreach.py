@@ -10,7 +10,10 @@ import os
 import random
 import re
 import threading
+import time
+from zoneinfo import ZoneInfo
 
+import httpx
 from google.genai import types
 from psycopg import sql
 from psycopg.types.json import Jsonb
@@ -28,7 +31,9 @@ MAX_UNANSWERED = 7                       # hard stop on outbound touches without
 LIMIT_BOUNDS = {"linkedin_invite": (1, 50), "linkedin": (1, 150), "email": (1, 500), "min_gap_hours": (0.5, 168), "max_unanswered": (1, 15)}
 SYNC_EVERY = dt.timedelta(hours=1)       # backstop poll; webhooks (registered in Unipile dashboard) are the fast path
 ACTIVE = ("new", "active", "engaged")
-TERMINAL = ("meeting", "not_interested", "do_not_contact", "completed", "error")
+TERMINAL = ("meeting", "not_interested", "do_not_contact", "completed", "bounced", "error")
+TICK = dt.timedelta(minutes=5)            # how often app.py runs tick()
+PER_TICK = 10                            # most prospects one strategy works per tick
 BOOKING_LINK = os.environ.get("BOOKING_LINK", "")
 
 
@@ -43,6 +48,94 @@ def _reply_arrived(p):
 
 def _ts(s: str) -> dt.datetime:
     return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+# ---------------------------------------------------------------- when and from where a strategy may send
+
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def window(tid) -> dict | None:
+    """The strategy's sending hours {tz, days, start, end}, or None = any time."""
+    return db.q("select send_window w from gtm.tenants where id=%s", (tid,))[0]["w"]
+
+
+def window_text(w) -> str:
+    return f"{' '.join(DAYS[i] for i in w['days'])} {w['start']}-{w['end']} {w['tz']}" if w else "any time, 24/7"
+
+
+def _bounds(w, day: dt.date) -> tuple[dt.datetime, dt.datetime]:
+    return tuple(dt.datetime.combine(day, dt.time.fromisoformat(w[k]), ZoneInfo(w["tz"])) for k in ("start", "end"))
+
+
+def is_open(w, at: dt.datetime) -> bool:
+    if not w:
+        return True
+    local = at.astimezone(ZoneInfo(w["tz"]))
+    start, end = _bounds(w, local.date())
+    return local.weekday() in w["days"] and start <= local < end
+
+
+def next_open(w, at: dt.datetime) -> dt.datetime:
+    """`at` itself if sending is allowed then, else the next opening."""
+    if is_open(w, at):
+        return at
+    day = at.astimezone(ZoneInfo(w["tz"])).date()
+    return next(s for i in range(8) if (d := day + dt.timedelta(days=i)).weekday() in w["days"] and (s := _bounds(w, d)[0]) >= at)
+
+
+def pace(tid, w, at: dt.datetime) -> int:
+    """How many prospects to work this tick, so the day's emails spread evenly over the sending hours."""
+    if not w:
+        return PER_TICK
+    left = limits(tid)["per_day"]["email"] - _used(tid, w).get("email", 0)
+    ticks = max(1, (_bounds(w, at.astimezone(ZoneInfo(w["tz"])).date())[1] - at) / TICK)
+    return max(1, min(PER_TICK, -int(-left // ticks)))
+
+
+def _used(tid, w) -> dict:
+    """Sends so far today (the strategy's own day), across all of the owner's strategies."""
+    today = dt.datetime.now(ZoneInfo(w["tz"]) if w else TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    return {r["channel"]: r["n"] for r in db.q(
+        "select channel, count(*) n from gtm.touches where direction='out' and created_at >= %s and tenant_id in "
+        "(select t.id from gtm.tenants t, gtm.tenants me where me.id=%s and (t.id = me.id or t.owner_id = me.owner_id)) "
+        "group by channel", (today, tid))}  # ponytail: caps per user; per sending account if users share accounts across keys
+
+
+_health: dict = {}
+
+
+def health(tid, fresh=False) -> dict:
+    """Can this strategy send right now, and if not, the real reason. Asks Unipile directly; cached for a minute."""
+    hit = _health.get(str(tid))
+    if hit and not fresh and time.monotonic() - hit[0] < 60:
+        return hit[1]
+    token = db.current_tenant.set(tid)
+    accts, errors = [], []
+    try:
+        cfg = unipile._cfg()
+        for _, key in unipile._keys(cfg):
+            try:
+                accts += unipile.call("GET", "/accounts", key=key)["data"]
+            except Exception as e:
+                errors.append("Unipile subscription is inactive: renew it at dashboard.unipile.com" if "subscription" in str(e) else str(e)[:200])
+    except Exception as e:
+        cfg = {}
+        errors.append(str(e)[:200])
+    finally:
+        db.current_tenant.reset(token)
+    out = {"available": [{"id": a["id"], "kind": unipile._kind(a), "name": a.get("name"), "status": a.get("status")} for a in accts if unipile._kind(a)]}
+    for kind in unipile.KINDS:
+        want = cfg.get(f"unipile_{kind}_account")
+        a = next((a for a in accts if a["id"] == want), None)
+        out[kind] = ("no account picked" if not want else "ok" if a and a.get("status") == "running" else
+                     f"account {a.get('name') or want} is {a.get('status')}: reconnect it on the Integrations page" if a else
+                     errors[0] if errors else "the picked account is no longer in Unipile: pick another on the Outreach tab")
+    out["can_send"] = any(out[k] == "ok" for k in unipile.KINDS)
+    out["problem"] = next((out[k] for k in ("email", "linkedin") if out[k] not in ("ok", "no account picked")), None) or (
+        None if out["can_send"] else errors[0] if errors else "no sending account picked for this strategy (Outreach tab)")
+    _health[str(tid)] = (time.monotonic(), out)
+    return out
 
 
 def _get(pid):
@@ -185,7 +278,7 @@ def research(p):
     since = dt.datetime.now(dt.timezone.utc) - NEWS_WINDOW
     who = {k: p[k] for k in ("name", "title", "company", "email", "data")}
     pub = unipile.li_public_id(p["linkedin_url"] or "")
-    if pub:
+    if pub and health(p["tenant_id"])["linkedin"] == "ok":  # email-only strategies fall through to the web search
         prof = unipile.li_profile(pub)
         dist = (prof.get("specifics") or {}).get("network_distance")
         upd.update(li_id=prof["id"], li_state="connected" if dist == "FIRST_DEGREE" else "not_connected")
@@ -234,8 +327,9 @@ def _strip_quote(t: str) -> str:
 def sync(p, pending: set | None = None) -> list[str]:
     """Pull the truth from Unipile into the timeline. Returns reasons to wake the agent."""
     db.current_tenant.set(p["tenant_id"])  # Unipile calls use this company's key + accounts
-    wake = []
-    if p["li_state"] == "invite_pending":
+    wake, h = [], health(p["tenant_id"])
+    li, mail = (h[k] != "no account picked" for k in ("linkedin", "email"))  # a channel the user dropped is skipped, not an error
+    if li and p["li_state"] == "invite_pending":
         pending = unipile.li_pending_ids() if pending is None else pending
         if p["li_id"] not in pending:
             dist = (unipile.li_profile(p["li_id"]).get("specifics") or {}).get("network_distance")
@@ -243,7 +337,7 @@ def sync(p, pending: set | None = None) -> list[str]:
             _set(p["id"], li_state=p["li_state"])
             if p["li_state"] == "connected" and _touch(p, "event", "event", "Accepted the LinkedIn connection request", external_id="li-accepted"):
                 wake.append("they accepted your LinkedIn connection request")
-    if p["li_state"] == "connected":
+    if li and p["li_state"] == "connected":
         chat = p["li_chat_id"] or unipile.li_chat_for(p["li_id"])
         if chat:
             if chat != p["li_chat_id"]:
@@ -257,14 +351,15 @@ def sync(p, pending: set | None = None) -> list[str]:
                     wake.append("new LinkedIn message from them")
                     _reply_arrived(p)
     first_email = db.q("select min(created_at) t from gtm.touches where prospect_id=%s and channel='email' and direction='out'", (p["id"],))[0]["t"]
-    if p["email"] and first_email:
+    if mail and p["email"] and first_email:
         after = first_email.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         for e in sorted(unipile.emails_from(p["email"], after), key=lambda e: e.get("date") or ""):
             if _touch(p, "email", "in", _strip_quote(e.get("body_plain") or e.get("snippet")), e.get("subject"), e["id"], e.get("date")):
                 wake.append("new email reply from them")
                 _reply_arrived(p)
             _set(p["id"], last_email_id=e["id"])
-    _set(p["id"], last_synced_at=_now())
+    _set(p["id"], last_synced_at=_now(), sync_error=None)
+    db.q("update gtm.prospects set flag_level=null, flag_reason=null where id=%s and flag_reason like 'Sync failed%%'", (p["id"],))
     return list(dict.fromkeys(wake))
 
 
@@ -318,7 +413,10 @@ How you work (defaults):
   (verified); anything else on LinkedIn (bio, headline, other experience) may be a past job. No role given: don't name one.
   RESEARCH.person.at_listed_company is no: don't assume they still work there.
   Company events: only RESEARCH.company_news, and say how long ago it happened if it isn't recent. Flag 'action' whenever a human should step in; don't flag routine sends.
-- Times below are in {tz}. You work 24/7, weekends and nights included: never hold a message back for office hours or a weekday."""
+- Follow-up emails normally reply in the existing thread (the subject stays the same). When the instructions ask for a separate or new
+  subject line, set new_thread true and write the new subject.
+- Times below are in {tz}. Sending hours: {hours}. The system enforces them, so plan check-ins inside them and never hold a message back
+  for any other reason of time or weekday."""
 
 
 BOOKING_CLAUSE = f"and share the booking link {BOOKING_LINK}" if BOOKING_LINK else "(ask for two times that suit them)"
@@ -337,10 +435,11 @@ SEQUENCE = [
 
 def playbook(tid) -> dict:
     """Read-only view of what every prospect agent is told (the live prompt rules, not a copy)."""
-    rules = SYSTEM.split("How you work (defaults):\n")[1].format(tz=TZ.key, booking=BOOKING_CLAUSE)
+    w = window(tid)
+    rules = SYSTEM.split("How you work (defaults):\n")[1].format(tz=w["tz"] if w else TZ.key, booking=BOOKING_CLAUSE, hours=window_text(w))
     return {"instructions": _instructions(tid), "booking_url": _booking(tid), "sequence": SEQUENCE,
             "rules": [" ".join(r.removeprefix("- ").split()) for r in rules.split("\n- ")],
-            "limits": limits(tid),
+            "limits": {**limits(tid), "hours": window_text(w)},
             "attachable": _attachable(tid),
             "objectives": db.q("select objective, count(*) n from gtm.prospects where tenant_id=%s group by 1 order by 2 desc", (tid,))}
 
@@ -357,6 +456,8 @@ def set_outreach_limits(tid, **kw) -> dict:
     for k, v in kw.items():
         if v is None:
             continue
+        if k not in LIMIT_BOUNDS:
+            raise ValueError(f"unknown limit {k}; use {list(LIMIT_BOUNDS)}")
         lo, hi = LIMIT_BOUNDS[k]
         if not lo <= float(v) <= hi:
             raise ValueError(f"{k} must be between {lo} and {hi}; nothing was changed")
@@ -389,22 +490,23 @@ def _timeline(p) -> tuple[str, list[dict]]:
     ts = db.q("select * from gtm.touches where prospect_id=%s order by created_at, id", (p["id"],))
     who = {"out": "YOU", "in": "THEM", "event": "EVENT"}
     special = {"agent": "YOUR NOTE", "manager": "MANAGER"}
-    lines = [f"[{t['created_at'].astimezone(TZ):%a %d %b %H:%M}] {special.get(t['channel']) or who[t['direction']]}"
+    w = window(p["tenant_id"])
+    tz = ZoneInfo(w["tz"]) if w else TZ
+    lines = [f"[{t['created_at'].astimezone(tz):%a %d %b %H:%M}] {special.get(t['channel']) or who[t['direction']]}"
              f" via {t['channel']}{' | subject: ' + t['subject'] if t['subject'] else ''}: {t['body']}" for t in ts]
     return "\n".join(lines[-60:]) or "(nothing yet)", ts
 
 
 def _allowed(p, ts) -> tuple[list[str], list[str]]:
     """Actions the code permits right now, plus the reasons others are blocked (shown to the agent)."""
-    today = dt.datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
-    used = {r["channel"]: r["n"] for r in db.q(
-        "select channel, count(*) n from gtm.touches where direction='out' and created_at >= %s and tenant_id in "
-        "(select t.id from gtm.tenants t, gtm.tenants me where me.id=%s and (t.id = me.id or t.owner_id = me.owner_id)) "
-        "group by channel", (today, p["tenant_id"]))}  # ponytail: caps per user; per sending account if users share accounts across keys
+    w, ok_from = window(p["tenant_id"]), health(p["tenant_id"])
+    used = _used(p["tenant_id"], w)
     L = limits(p["tenant_id"])
     last_in = max((t["created_at"] for t in ts if t["direction"] == "in"), default=None)
     outs = [t for t in ts if t["direction"] == "out" and (last_in is None or t["created_at"] > last_in)]
     notes = []
+    if not p["reply_pending_at"] and not is_open(w, _now()):  # people who wrote to us are answered at any hour
+        return [], [f"outside sending hours ({window_text(w)}); opens {next_open(w, _now()):%a %d %b %H:%M}"]
     if len(outs) >= L["max_unanswered"]:
         return [], [f"{len(outs)} unanswered touches: no more sends; wrap up (completed + flag done)"]
     if outs and _now() - outs[-1]["created_at"] < dt.timedelta(hours=L["min_gap_hours"]):
@@ -413,7 +515,9 @@ def _allowed(p, ts) -> tuple[list[str], list[str]]:
     for action, ok in [("linkedin_invite", p["li_id"] and p["li_state"] == "not_connected"),
                        ("linkedin", p["li_id"] and p["li_state"] == "connected"),
                        ("email", True)]:  # no address yet is fine if they give one now (new_email)
-        if ok and used.get(action, 0) < L["per_day"][action]:
+        if ok and ok_from[action.split("_")[0]] != "ok":
+            notes.append(f"{action} unavailable: {ok_from[action.split('_')[0]]}")
+        elif ok and used.get(action, 0) < L["per_day"][action]:
             can.append(action)
         elif ok:
             notes.append(f"{action} daily cap reached; available again tomorrow")
@@ -436,6 +540,7 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
                   "referral_name": {"type": "string", "description": "referred person's name, if given"},
                   "referral_title": {"type": "string", "description": "referred person's role, if given"},
                   "subject": {"type": "string", "description": "subject for a NEW email thread (ignored when replying in an existing thread)"},
+                  "new_thread": {"type": "boolean", "description": "email only: true = send as a new email under a new `subject` instead of replying in the open thread"},
                   "text": {"type": "string", "description": "exact text to send, plain text. Empty for a connection request without a note."},
                   "status": {"type": "string", "enum": ["active", "engaged", "meeting", "not_interested", "do_not_contact", "completed"]},
                   "next_check_in_hours": {"type": "number", "description": "when to wake and reconsider if nothing new happens"},
@@ -447,15 +552,16 @@ def _decide(p, reason, ts_text, can, notes) -> dict:
     state = {"status": p["status"], "linkedin": p["li_state"] or "no LinkedIn URL", "email": p["email"] or "no email",
              "email_thread_open": bool(p["last_email_id"]), "your_previous_plan": p["plan"],
              "actions_allowed_now": can or ["none"], "blocked": notes, "attachable_assets": files}
-    prompt = (f"NOW: {dt.datetime.now(TZ):%A %d %b %Y %H:%M} ({TZ.key})\nWOKEN BECAUSE: {reason}\n\nOBJECTIVE: {p['objective']}\n\n"
+    w = window(p["tenant_id"])
+    tz = ZoneInfo(w["tz"]) if w else TZ
+    prompt = (f"NOW: {dt.datetime.now(tz):%A %d %b %Y %H:%M} ({tz.key})\nWOKEN BECAUSE: {reason}\n\nOBJECTIVE: {p['objective']}\n\n"
               f"STANDING INSTRUCTIONS: {_instructions(p['tenant_id']) or '(none)'}\n\n"
               f"BOOKING LINK: {_booking(p['tenant_id']) or '(none: propose times in plain words)'} -- never in a first touch; "
               "share it once they show interest or ask when to meet, so they can pick a slot themselves.\n\n"
               f"PROSPECT: {json.dumps({k: p[k] for k in ('name', 'title', 'company', 'data')}, default=str)}\n"
               f"RESEARCH: {json.dumps(p['research'], default=str)[:10000]}\n\nSTATE: {json.dumps(state, default=str)}\n\n"
               f"TIMELINE (oldest first):\n{ts_text}\n\nCOMPANY CONTEXT: {_company_context(p['tenant_id'])}")
-    system = SYSTEM.format(sender=sender, company=company, tz=TZ.key,
-                           booking=BOOKING_CLAUSE)
+    system = SYSTEM.format(sender=sender, company=company, tz=tz.key, hours=window_text(w), booking=BOOKING_CLAUSE)
     resp = client.models.generate_content(model=MODEL, contents=prompt, config=types.GenerateContentConfig(
         system_instruction=system, response_mime_type="application/json", response_json_schema=schema))
     return json.loads(resp.text)
@@ -480,29 +586,44 @@ def _attachment(p, asset_id) -> tuple[list[dict] | None, str]:
              "content": base64.b64encode(bytes(f["content"])).decode()}], f" (attached: {f['filename']})"
 
 
+class DeliveryUnknown(Exception):
+    """The connection dropped after we handed the message over: it may have been sent, so it is never retried blindly."""
+
+
+def _send(p, channel, text, fn, *args, subject=None):
+    try:
+        return fn(*args)
+    except httpx.TransportError as e:
+        if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+            raise  # never left us: safe to retry
+        _touch(p, channel, "out", text + "\n(delivery unconfirmed: the connection dropped while sending)", subject)
+        raise DeliveryUnknown(f"{channel} to {p['name'] or p['email']} may or may not have been sent; check the outbox") from e
+
+
 def _execute(p, d):
     a = d["action"]  # em/en dashes are the #1 "written by AI" tell; the prompt alone doesn't stop them
     text = re.sub(r"\s*[—–]\s*", ", ", (d.get("text") or "").strip())
     if a == "linkedin_invite":
         note = text if len(text) <= 200 else ""
-        r = unipile.li_invite(p["li_id"], note)
+        r = _send(p, a, note or "(connection request, no note)", unipile.li_invite, p["li_id"], note)
         _set(p["id"], li_state="invite_pending")
         _touch(p, "linkedin_invite", "out", note or "(connection request, no note)", external_id=r.get("id"))
     elif a == "linkedin":
         if not text:
             raise ValueError("agent chose linkedin with empty text")
         files, note = _attachment(p, d.get("attach_asset_id"))
-        chat, mid = unipile.li_send(text, p["li_chat_id"], p["li_id"], files)
+        chat, mid = _send(p, a, text + note, unipile.li_send, text, p["li_chat_id"], p["li_id"], files)
         _set(p["id"], li_chat_id=chat)
         _touch(p, "linkedin", "out", text + note, external_id=mid)
     elif a == "email":
         if not text:
             raise ValueError("agent chose email with empty text")
-        in_thread = p["last_email_id"] and p["email_subject"]
+        in_thread = p["last_email_id"] and p["email_subject"] and not (d.get("new_thread") and d.get("subject"))
         subject = "Re: " + re.sub(r"^(re:\s*)+", "", p["email_subject"], flags=re.I) if in_thread else (d.get("subject") or "quick question")
         files, note = _attachment(p, d.get("attach_asset_id"))
-        eid = unipile.send_email(p["email"], p["name"], subject, text, p["last_email_id"] if in_thread else None, files)
-        _set(p["id"], last_email_id=eid or p["last_email_id"], email_subject=p["email_subject"] or subject)
+        eid = _send(p, a, text + note, unipile.send_email, p["email"], p["name"], subject, text,
+                    p["last_email_id"] if in_thread else None, files, subject=subject)
+        _set(p["id"], last_email_id=eid or p["last_email_id"], email_subject=p["email_subject"] if in_thread else subject)
         _touch(p, "email", "out", text + note, subject, eid or None)
 
 
@@ -537,31 +658,58 @@ def _refer(p, d):
     _touch(p, "event", "event", f"Referred us to {d.get('referral_name') or to} <{to}>: added as a new prospect")
 
 
-def step(pid, reason: str):
-    if not db.q("update gtm.prospects set locked_until = now() + interval '5 minutes' where id=%s "
-                "and (locked_until is null or locked_until < now()) returning id", (pid,)):
-        return  # someone else is already working this prospect
+def _held_back(p) -> str | None:
+    """Why this prospect must not be worked, or None."""
+    if p["paused"]:
+        return "paused"
+    if p["status"] == "do_not_contact" or (p["status"] == "bounced" and not p["reply_pending_at"]):
+        return p["status"]
+    if db.q("select 1 from gtm.tenants where id=%s and outreach_paused", (p["tenant_id"],)):
+        return "the whole strategy is paused"
+
+
+def step(pid, reason: str) -> str:
+    """Work one prospect once. Returns what happened, in words."""
+    lock = db.q("update gtm.prospects set locked_until = now() + interval '15 minutes' where id=%s "
+                "and (locked_until is null or locked_until < now()) returning locked_until", (pid,))
+    if not lock:
+        return "already being worked right now"
     p = None
     try:
         p = _get(pid)
         db.current_tenant.set(p["tenant_id"])  # Unipile calls use this company's key + accounts
-        if p["paused"] or p["status"] == "do_not_contact" or                 db.q("select 1 from gtm.tenants where id=%s and outreach_paused", (p["tenant_id"],)):
-            return
+        if why := _held_back(p):
+            return f"not worked: {why}"
+        h = health(p["tenant_id"])
+        if not h["can_send"]:  # nothing can go out: don't spend a model call or touch the plan
+            return f"not worked: {h['problem']}"
         if p["research"] is None:
             try:
                 research(p)
             except ResearchPending:
-                return _set(pid, next_action_at=_now() + dt.timedelta(minutes=15))  # no first touch without verified research
-            sync(_get(pid))  # pulls any existing LinkedIn conversation in as context
+                _set(pid, next_action_at=_now() + dt.timedelta(minutes=15))  # no first touch without verified research
+                return "waiting: research could not be verified yet, retrying in 15 minutes"
+            p = _get(pid)
+        if p["sync_error"] or p["last_synced_at"] is None or _now() - p["last_synced_at"] > dt.timedelta(minutes=10):
+            try:
+                sync(p)  # never write over a reply we haven't seen; also pulls in any earlier LinkedIn conversation
+            except Exception as e:
+                _set(pid, sync_error=str(e)[:600], next_action_at=_now() + dt.timedelta(minutes=30))
+                return f"waiting: couldn't check for replies first ({str(e)[:200]})"
             p = _get(pid)
         now = _now()
         ts_text, ts = _timeline(p)
         can, notes = _allowed(p, ts)
+        w = window(p["tenant_id"])
+        if not p["reply_pending_at"] and not is_open(w, now):
+            _set(pid, next_action_at=next_open(w, now) + dt.timedelta(minutes=random.randint(0, 40)))
+            return f"waiting: {notes[0]}"
         if p["reply_pending_at"]:
             reason = "they sent you a new message: answer it"
         d = _decide(p, reason, ts_text, can, notes)
-        if _get(pid)["reply_pending_at"] != p["reply_pending_at"]:
-            return  # they wrote again while we were thinking; the queued wake-up answers everything together
+        fresh = _get(pid)
+        if _held_back(fresh) or any(fresh[k] != p[k] for k in ("reply_pending_at", "status", "objective", "next_action_at")):
+            return "stopped: this prospect was changed (or wrote to us) while the message was being written; nothing was sent"
         new = (d.get("new_email") or "").strip().lower()
         if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", new) and new != (p["email"] or "").lower():
             if db.q("select 1 from gtm.prospects where tenant_id=%s and lower(email)=%s", (p["tenant_id"], new)):
@@ -578,104 +726,30 @@ def step(pid, reason: str):
         status = d["status"]
         hours = min(max(float(d.get("next_check_in_hours") or 24), 0.5), 24 * 21)
         upd = {"status": status, "plan": d["plan"], "reply_pending_at": None,
-               "next_action_at": None if status in TERMINAL else now + dt.timedelta(hours=hours, minutes=random.randint(0, 40))}
+               "next_action_at": None if status in TERMINAL else next_open(w, now + dt.timedelta(hours=hours)) + dt.timedelta(minutes=random.randint(0, 40))}
         if d.get("flag_level", "none") != "none":
             upd.update(flag_level=d["flag_level"], flag_reason=d.get("flag_reason") or d["plan"])
             _notify(p, d["flag_level"], upd["flag_reason"])
+        elif (p["flag_reason"] or "").startswith("Agent hit an error"):
+            upd.update(flag_level=None, flag_reason=None)  # it works again
+        fresh = _get(pid)  # someone may have changed the prospect while the message was going out: their change wins
+        if fresh["status"] != p["status"]:
+            upd.pop("status"), upd.pop("next_action_at")
+        elif fresh["next_action_at"] != p["next_action_at"]:
+            upd.pop("next_action_at")
+        if fresh["reply_pending_at"] != p["reply_pending_at"]:
+            upd.pop("reply_pending_at"), upd.pop("next_action_at", None)
         _set(pid, **upd)
         _touch(p, "agent", "event", f"{d['reasoning']}\nAction: {d['action']}. Next: {d['plan']}")
+        return (f"sent {d['action']}: {(d.get('text') or '')[:300]}" if d["action"] != "none" else f"sent nothing: {d['reasoning'][:300]}")
     except Exception as e:
         msg = f"{type(e).__name__}: {e}"[:600]
-        _set(pid, flag_level="action", flag_reason=f"Agent hit an error: {msg}", next_action_at=_now() + dt.timedelta(hours=6))
+        _set(pid, flag_level="action", flag_reason=f"Agent hit an error: {msg}", next_action_at=_now() + dt.timedelta(hours=24 if isinstance(e, DeliveryUnknown) else 6))
         if p:
             _touch(p, "agent", "event", f"Error: {msg}")
+        return f"error: {msg}"
     finally:
-        _set(pid, locked_until=None)
-
-
-# ---------------------------------------------------------------- controls for the chat agent (tools.py)
-
-WAKE_INLINE = 5  # ponytail: wake this many while the chat waits; the 5-min tick picks up the rest
-
-
-def list_outreach(tid, ids=None) -> dict:
-    rows = db.q("""select p.id, p.name, p.company, p.title, p.status, p.paused, p.objective, p.plan, p.next_action_at, p.reply_pending_at, p.li_state,
-                          p.email is not null has_email, p.flag_level, p.flag_reason,
-                          (select count(*) from gtm.touches t where t.prospect_id=p.id and t.direction='out') sent,
-                          (select count(*) from gtm.touches t where t.prospect_id=p.id and t.direction='in') replies,
-                          (select json_build_object('at', t.created_at, 'channel', t.channel, 'direction', t.direction, 'text', left(t.body, 400))
-                             from gtm.touches t where t.prospect_id=p.id and t.direction<>'event' order by t.created_at desc limit 1) last_message
-                   from gtm.prospects p where p.tenant_id=%s and (%s::uuid[] is null or p.id = any(%s::uuid[]))
-                   order by p.updated_at desc limit 100""", (tid, ids, ids))
-    for r in rows:
-        if r["next_action_at"]:
-            r["next_action_at"] = f"{r['next_action_at'].astimezone(TZ):%a %d %b %H:%M} {TZ.key}"
-    return {"standing_instructions": _instructions(tid), "limits": limits(tid), "prospects": rows}
-
-
-def _wake(tid, ids, reason) -> dict:
-    """Make live prospects reconsider now. step() still enforces caps and gaps."""
-    live = db.q("update gtm.prospects set next_action_at = now() where tenant_id=%s and id = any(%s::uuid[]) and not paused "
-                "and status = any(%s) returning *", (tid, ids, list(ACTIVE)))
-    errors = []
-    for p in live[:WAKE_INLINE]:
-        try:
-            if p["research"] is not None:
-                sync(p)  # never follow up over a reply we haven't seen yet
-            step(p["id"], reason)
-        except Exception as e:
-            errors.append(f"{p['name'] or p['id']}: {e}"[:300])
-    out = list_outreach(tid, ids)
-    if len(live) > WAKE_INLINE:
-        out["queued"] = f"{len(live) - WAKE_INLINE} more will re-plan over the next few minutes"
-    if errors:
-        out["errors"] = errors
-    return out
-
-
-def set_outreach_instructions(tid, instructions: str) -> dict:
-    db.q("update gtm.tenants set outreach_instructions=%s where id=%s", (instructions.strip() or None, tid))
-    ids = [r["id"] for r in db.q("select id from gtm.prospects where tenant_id=%s and not paused and status = any(%s)", (tid, list(ACTIVE)))]
-    return _wake(tid, ids, "your manager changed the standing instructions: re-plan this prospect under them")
-
-
-def edit_outreach_instructions(tid, old_text: str, new_text: str) -> dict:
-    """Change part of the standing instructions in place; empty old_text appends new_text."""
-    cur = _instructions(tid) or ""
-    if not old_text:
-        return set_outreach_instructions(tid, f"{cur}\n{new_text}".strip())
-    n = cur.count(old_text)
-    if n != 1:
-        raise ValueError(f"old_text found {n} times in the instructions; copy it exactly (list_outreach shows them) and make it unique")
-    return set_outreach_instructions(tid, cur.replace(old_text, new_text))
-
-
-def update_outreach(tid, prospect_ids: list[str], instruction: str | None = None, objective: str | None = None,
-                    paused: bool | None = None, status: str | None = None, next_check_in: str | None = None,
-                    clear_flag: bool = False) -> dict:
-    if status not in (None, "active", "meeting", "not_interested", "do_not_contact", "completed"):
-        raise ValueError(f"bad status {status}")
-    at = _ts(next_check_in) if next_check_in else None
-    if at and at.tzinfo is None:
-        at = at.replace(tzinfo=TZ)
-    ps = db.q("select * from gtm.prospects where tenant_id=%s and id = any(%s::uuid[])", (tid, prospect_ids))
-    if len(ps) != len(set(prospect_ids)):
-        raise ValueError("some prospect_ids don't exist; use ids from list_outreach. Nothing was changed.")
-    if any(p["status"] == "do_not_contact" for p in ps):
-        raise ValueError("a selected prospect is do_not_contact, which is permanent. Nothing was changed.")
-    upd = {k: v for k, v in {"objective": objective, "paused": paused, "status": status, "next_action_at": at}.items() if v is not None}
-    if status in TERMINAL:
-        upd.update(next_action_at=None, reply_pending_at=None)
-    if clear_flag:
-        upd.update(flag_level=None, flag_reason=None)
-    for p in ps:
-        if upd:
-            _set(p["id"], **upd)
-        if instruction:
-            _touch(p, "manager", "event", instruction)
-    if at is None and (instruction or objective or paused is False or status == "active"):
-        return _wake(tid, prospect_ids, "your manager just gave you new direction on this prospect: " + (instruction or "see the objective and status"))
-    return list_outreach(tid, prospect_ids)
+        db.q("update gtm.prospects set locked_until = null where id=%s and locked_until=%s", (pid, lock[0]["locked_until"]))
 
 
 # ---------------------------------------------------------------- triggers
@@ -684,7 +758,7 @@ def _sync_then_step(p, pending=None):
     try:
         wake = sync(p, pending)
     except Exception as e:
-        _set(p["id"], last_synced_at=_now(), flag_level="action", flag_reason=f"Sync failed: {e}"[:600])
+        _set(p["id"], last_synced_at=_now(), sync_error=str(e)[:600])  # step() refuses to send until a sync succeeds
         return
     if wake and not p["paused"] and p["status"] != "do_not_contact" and not _get(p["id"])["reply_pending_at"]:
         step(p["id"], "; ".join(wake))
@@ -697,8 +771,20 @@ def tick() -> dict:
     if not _tick_lock.acquire(blocking=False):
         return {"skipped": "tick already running"}
     try:
-        live = "not paused and status not in ('do_not_contact','error') and research is not null"
-        pend = db.q(f"select * from gtm.prospects where li_state='invite_pending' and {live}")
+        # One check per strategy up front: a dead mailbox costs one API call per tick, not a model call per prospect.
+        up = {}
+        for t in db.q("select id, send_blocked from gtm.tenants t where exists (select 1 from gtm.prospects p where p.tenant_id = t.id "
+                      "and not p.paused and p.status not in ('do_not_contact','bounced','error'))"):
+            h = health(t["id"], fresh=True)
+            up[t["id"]] = h["can_send"]
+            blocked = None if h["can_send"] else h["problem"]
+            if blocked != t["send_blocked"]:
+                db.q("update gtm.tenants set send_blocked=%s where id=%s", (blocked, t["id"]))
+                db.q("insert into gtm.audit_log (tenant_id, actor, action, detail) values (%s,'engine',%s,%s)",
+                     (t["id"], "sending blocked" if blocked else "sending works again", Jsonb({"reason": blocked or t["send_blocked"]})))
+        ok = [t for t, can in up.items() if can]
+        live = "not paused and status not in ('do_not_contact','bounced','error') and research is not null and tenant_id = any(%s)"
+        pend = db.q(f"select * from gtm.prospects where li_state='invite_pending' and {live}", (ok,))
         for tid in {p["tenant_id"] for p in pend}:
             db.current_tenant.set(tid)
             try:
@@ -711,16 +797,22 @@ def tick() -> dict:
                     _sync_then_step(p, ids)
         stale = db.q(f"select * from gtm.prospects where {live} and created_at > now() - interval '60 days' "
                      "and (last_synced_at is null or last_synced_at < %s) order by last_synced_at nulls first limit 20",
-                     (_now() - SYNC_EVERY,))
+                     (ok, _now() - SYNC_EVERY))
         for p in stale:
             _sync_then_step(p)
-        due = db.q("select id, status from gtm.prospects where not paused and status <> 'do_not_contact' "
-                   "and (status in ('new','active','engaged') or reply_pending_at is not null) "
-                   "and next_action_at <= now() and tenant_id not in (select id from gtm.tenants where outreach_paused) order by reply_pending_at is null, next_action_at limit 10")
-        for r in due:
-            step(r["id"], "new prospect: research is done, plan and make the first move" if r["status"] == "new"
-                 else "scheduled check-in: your own follow-up reminder fired")
-        return {"invites_checked": len(pend), "synced": len(stale), "stepped": len(due)}
+        stepped = 0
+        for tid in ok:
+            w = window(tid)
+            # replies first and at any hour; everyone else only inside the sending hours, at an even pace
+            due = db.q("select id, status from gtm.prospects where tenant_id=%s and not paused and next_action_at <= now() and "
+                       "status <> 'do_not_contact' and (reply_pending_at is not null or (%s and status in ('new','active','engaged'))) "
+                       "and not exists (select 1 from gtm.tenants t where t.id = tenant_id and t.outreach_paused) "
+                       "order by reply_pending_at is null, next_action_at limit %s", (tid, is_open(w, _now()), pace(tid, w, _now())))
+            for r in due:
+                step(r["id"], "new prospect: research is done, plan and make the first move" if r["status"] == "new"
+                     else "scheduled check-in: your own follow-up reminder fired")
+            stepped += len(due)
+        return {"invites_checked": len(pend), "synced": len(stale), "stepped": stepped, "blocked": len(up) - len(ok)}
     finally:
         _tick_lock.release()
 
@@ -737,8 +829,13 @@ def on_webhook(payload: dict, tenant: str | None = None, user: str | None = None
               (lower, list(strs), list(strs), tenant, user, tenant, user))
     for p in ps:
         if "email.new.bounce" in raw and p["email"] and p["email"].lower() in raw.lower():
-            _set(p["id"], email=None, flag_level="action", flag_reason=f"Email to {p['email']} bounced; removed it. LinkedIn only from now.")
+            if p["status"] == "bounced":
+                continue
             _touch(p, "event", "event", f"Email bounced ({p['email']})")
+            if p["linkedin_url"] or p["li_id"]:
+                _set(p["id"], email=None, flag_level="action", flag_reason=f"Email to {p['email']} bounced; removed it. LinkedIn only from now.")
+            else:  # nothing left to reach them on; not an opt-out, a new address reopens them
+                _set(p["id"], status="bounced", next_action_at=None, flag_level="info", flag_reason=f"Email to {p['email']} bounced and there is no LinkedIn profile.")
             continue
         _sync_then_step(p)
     return len(ps)
@@ -750,4 +847,9 @@ if __name__ == "__main__":  # self-checks for the pure logic, no network
     assert map_row({"email": "nope"})["email"] is None
     assert map_row({"First Name": "A", "Last Name": "B"})["name"] == "A B"
     assert _strip_quote("sounds good\n\nOn Tue, 8 Dec, Hatim <h@x.io> wrote:\n> hi") == "sounds good"
+    cairo = {"tz": "Africa/Cairo", "days": [6, 0, 1, 2, 3], "start": "09:00", "end": "17:00"}
+    at = lambda s: dt.datetime.fromisoformat(s).replace(tzinfo=ZoneInfo("Africa/Cairo"))
+    assert is_open(cairo, at("2026-12-27T09:00")) and not is_open(cairo, at("2026-12-27T17:00")) and not is_open(cairo, at("2026-12-25T11:00"))
+    assert next_open(cairo, at("2026-12-24T18:00")) == at("2026-12-27T09:00")  # Thursday evening -> Sunday, over the Fri/Sat weekend
+    assert next_open(cairo, at("2026-12-27T07:00")) == at("2026-12-27T09:00") and next_open(None, at("2026-12-25T03:00")) == at("2026-12-25T03:00")
     print("outreach self-check ok")
