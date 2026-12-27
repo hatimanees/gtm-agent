@@ -63,6 +63,11 @@
   .co span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13.5px}
   .side .none{padding:4px 16px;font-size:12.5px;color:var(--faint)}
 
+  .chat-it{display:block;width:100%;text-align:left;padding:12px 14px;border-radius:12px;box-shadow:inset 0 0 0 1px var(--line)}
+  .chat-it:hover{background:var(--rail)} .chat-it.on{box-shadow:inset 0 0 0 1.5px var(--ink)}
+  .chat-it b{font-weight:600} .chat-it small{display:block;font-size:12px;color:var(--muted)}
+  .chat-it p{margin-top:4px;font-size:12.5px;color:var(--ink-2);white-space:pre-line;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+
   /* chat column */
   .main{display:flex;flex-direction:column;min-width:0;min-height:0}
   .top{display:flex;align-items:center;gap:8px;height:56px;padding:0 20px;border-bottom:1px solid var(--line-2);flex:none;min-width:0}
@@ -207,7 +212,8 @@
 </aside>
 
 <main class="main">
-  <div class="top"><b id="coName">No strategy</b><a id="coSite" target="_blank" rel="noopener"></a></div>
+  <div class="top"><b id="coName">No strategy</b><a id="coSite" target="_blank" rel="noopener"></a>
+    <span style="flex:1"></span><button class="btn ghost sm" id="histBtn"></button><button class="btn sm" id="newChat"></button></div>
   <div id="log" aria-live="polite"></div>
   <div class="compose-wrap"><form class="compose-in" id="sendForm">
     <div class="compose">
@@ -275,6 +281,7 @@
 </div></div>
 
 <dialog id="pd"><div class="dlg-h"><h3 id="pdName"></h3><span id="pdBtns" style="margin-left:auto" class="row"></span><button class="btn ghost icon sm" id="pdClose" aria-label="Close">✕</button></div><div class="dlg-b" id="pdBody"></div></dialog>
+<dialog id="hd" aria-label="Chat history"><div class="dlg-h"><h3>Chat history</h3><button class="btn ghost icon sm" id="hdClose" aria-label="Close" style="margin-left:auto">✕</button></div><div class="dlg-b" id="hdBody"></div></dialog>
 <dialog id="nd"><form method="dialog" id="ndForm">
   <div class="dlg-h"><h3>New strategy</h3></div>
   <div class="dlg-b">
@@ -305,7 +312,7 @@ const I = {
   check: svg('<path d="M5 12l5 5 9-10"/>'),
   list: svg('<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'),
 };
-$("intgBtn").querySelector("i").innerHTML = I.plug; $("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New strategy"; $("sendBtn").innerHTML = I.send; $("attachBtn").innerHTML = I.clip; $("wideBtn").innerHTML = I.expand;
+$("intgBtn").querySelector("i").innerHTML = I.plug; $("markIc").innerHTML = I.spark; $("newTenant").innerHTML = I.plus + "New strategy"; $("sendBtn").innerHTML = I.send; $("attachBtn").innerHTML = I.clip; $("wideBtn").innerHTML = I.expand; $("histBtn").innerHTML = I.list + "History"; $("newChat").innerHTML = I.plus + "New chat";
 const TABS = {playbook:[I.list,"Playbook"], assets:[I.file,"Assets"], outreach:[I.users,"Outreach"]};
 document.querySelectorAll("[role=tab]").forEach(b => b.innerHTML = TABS[b.dataset.tab][0] + TABS[b.dataset.tab][1] + (b.dataset.tab==="outreach" ? '<span id="flagBadge"></span>' : ""));
 let tid = localStorage.tid, tab = "playbook", tenants = [];
@@ -376,11 +383,29 @@ function hello(){
     : `<div class="hello"><h1>Add a <span class="serif">strategy</span> to begin.</h1><p>Tell it your company. The agent researches it, builds the plan, and runs outreach from there.</p><button class="btn primary" onclick="$('newTenant').click()">${I.plus}New strategy</button></div>`;
   $("log").querySelectorAll(".start").forEach(b => b.onclick = () => { $("input").value = STARTS[b.dataset.i][3]; $("input").focus(); grow(); });
 }
+let cid = null, cidFor = null, chats = [];  // open chat, and the strategy it belongs to
 async function loadChat(){
-  const msgs = await api(`/api/tenants/${tid}/chat`);
+  const t = tid; if(cidFor !== t){ cid = null; cidFor = t; }
+  const list = await api(`/api/tenants/${t}/chats`); if(t !== tid) return;
+  chats = list; cid ??= chats[0]?.id || crypto.randomUUID();
+  const c = cid, chat = chats.find(x => x.id === c);
+  const msgs = chat ? await api(`/api/tenants/${t}/chat?chat_id=${c}`) : [];
+  if(t !== tid || c !== cid) return;
   if(!msgs.length) return hello();
-  $("log").innerHTML = ""; msgs.forEach(renderMsg);
+  $("log").innerHTML = "";
+  if(chat.summary) thread().insertAdjacentHTML("beforeend", `<details class="trace"><summary>${I.chev}Chat summary</summary><div class="prose" style="padding:10px 14px;border-top:1px solid var(--line-2);font-size:13px">${md(chat.summary)}</div></details>`);
+  msgs.forEach(renderMsg);
 }
+$("newChat").onclick = () => { if(!tid) return $("newTenant").click(); cid = crypto.randomUUID(); cidFor = tid; hello(); $("input").focus(); };
+$("histBtn").onclick = async () => {
+  if(!tid) return;
+  chats = await api(`/api/tenants/${tid}/chats`);
+  $("hdBody").innerHTML = chats.map(c => `<button class="chat-it${c.id===cid?" on":""}" data-id="${c.id}"><b>${esc(c.title)}</b><small>${new Date(c.updated_at).toLocaleString([], {dateStyle:"medium", timeStyle:"short"})} · ${c.messages} message${c.messages>1?"s":""}</small>${c.summary ? `<p>${md(c.summary)}</p>` : ""}</button>`).join("")
+    || `<p class="muted">No chats yet.</p>`;
+  $("hdBody").querySelectorAll(".chat-it").forEach(b => b.onclick = () => { cid = b.dataset.id; $("hd").close(); loadChat(); });
+  $("hd").showModal();
+};
+$("hdClose").onclick = () => $("hd").close();
 const cur = () => tenants.find(t=>t.id===tid) || {};
 async function setTenant(v){ const t = await json(`/api/tenants/${tid}`, v, "PATCH"); tenants = tenants.map(x => x.id===t.id ? t : x); return t; }
 $("bookSave").onclick = async () => {
@@ -499,7 +524,7 @@ function renderIntg(s, msg=""){
   });
 }
 
-let busy = false, stopped = false, attached = null;
+let busy = false, stopped = false, attached = null, runTid = null;
 const grow = () => { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 220) + "px"; if(!busy) $("sendBtn").disabled = !t.value.trim() && !attached; };
 $("input").oninput = grow;
 function setAttached(f){
@@ -520,11 +545,12 @@ $("sendForm").onsubmit = async e => {
   if(busy){  // Stop: the agent finishes the step it's on, then ends its turn
     stopped = true; $("sendBtn").disabled = true;
     const w = $("log").querySelector(".pending .shimmer"); if(w) w.textContent = "Stopping after the current step…";
-    api(`/api/tenants/${tid}/chat/stop`, {method:"POST"}).catch(()=>{});
+    api(`/api/tenants/${runTid}/chat/stop`, {method:"POST"}).catch(()=>{});
     return;
   }
   let text = $("input").value.trim(); const file = attached;
-  if((!text && !file) || !tid) return;
+  if((!text && !file) || !tid || !cid) return;
+  const t = runTid = tid, c = cid;  // the user may open another chat or strategy while this runs
   if(!$("log").querySelector(".thread")) $("log").innerHTML = "";
   renderMsg({role:"user", content: text + (file ? (text ? "\n" : "") + "📎 " + file.name : "")});
   $("input").value = ""; setAttached(null); stopped = false; setBusy(true);
@@ -535,15 +561,16 @@ $("sendForm").onsubmit = async e => {
   try {
     if(file){  // reuse the Assets pipeline: stored, evaluated, and attachable by outreach
       const fd = new FormData(); fd.append("file", file);
-      const a = await api(`/api/tenants/${tid}/assets`, {method:"POST", body:fd});
+      const a = await api(`/api/tenants/${t}/assets`, {method:"POST", body:fd});
       text = (text || "I've attached a file. Take a look and tell me how you'll use it.") +
         `\n\n[Attached: ${a.filename} (asset ${a.id}), saved to Assets, scored ${a.score ?? "?"}/100. ${a.evaluation?.summary || ""}]`;
       if(stopped){ wait.remove(); refresh(); return; }
       wait.querySelector(".shimmer").textContent = "Working…";
     }
-    await json(`/api/tenants/${tid}/chat`, {message:text}); wait.remove(); refresh();
+    const r = await json(`/api/tenants/${t}/chat`, {message:text, chat_id:c}); if(!r.chat_id) throw new Error(r.reply);  // not saved: another turn is running
+    wait.remove(); refresh();
   }
-  catch(err){ wait.remove(); renderMsg({role:"assistant", content:"Error: "+err.message, error:true}); }
+  catch(err){ wait.remove(); if(t===tid && c===cid) renderMsg({role:"assistant", content:"Error: "+err.message, error:true}); }
   finally { clearInterval(timer); setBusy(false); }
 };
 $("input").onkeydown = e => { if(e.key==="Enter" && !e.shiftKey){ e.preventDefault(); if(!busy) $("sendForm").requestSubmit(); } };

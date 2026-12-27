@@ -7,6 +7,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
+from uuid import UUID
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -130,6 +131,7 @@ class NewTenant(BaseModel):
 
 class Chat(BaseModel):
     message: str
+    chat_id: UUID | None = None  # made by the browser; a new id starts a new chat, none = the latest chat
 
 
 def _tenant(tid: str):
@@ -159,16 +161,29 @@ def create_tenant(t: NewTenant):
                 (t.name, t.website, current_user.get()))[0]
 
 
-@app.get("/api/tenants/{tid}/chat")
-def history(tid: str):
+@app.get("/api/tenants/{tid}/chats")
+def chats(tid: str):
     _tenant(tid)
-    return db.q("select role, content, tools, created_at from gtm.chat_messages where tenant_id=%s order by id", (tid,))
+    return db.q("""select c.id, coalesce(c.title, left(f.content, 80)) title, c.summary, c.updated_at,
+                          (select count(*) from gtm.chat_messages m where m.chat_id=c.id) messages
+                   from gtm.chats c join lateral (select content from gtm.chat_messages m where m.chat_id=c.id order by id limit 1) f on true
+                   where c.tenant_id=%s order by c.updated_at desc""", (tid,))
+
+
+@app.get("/api/tenants/{tid}/chat")
+def history(tid: str, chat_id: UUID | None = None):
+    _tenant(tid)
+    return db.q("""select role, content, tools, created_at from gtm.chat_messages where tenant_id=%s and chat_id =
+                   coalesce(%s, (select id from gtm.chats where tenant_id=%s order by updated_at desc limit 1)) order by id""", (tid, chat_id, tid))
 
 
 @app.post("/api/tenants/{tid}/chat")
 def chat(tid: str, body: Chat):  # sync def -> runs in threadpool, long agent runs don't block the server
     _tenant(tid)
-    return agent.run(tid, body.message)
+    try:
+        return agent.run(tid, body.message, body.chat_id and str(body.chat_id))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
 
 
 @app.post("/api/tenants/{tid}/chat/stop")

@@ -15,7 +15,7 @@ load_dotenv(r"C:\env\.env")
 load_dotenv(Path(__file__).with_name(".env"), override=True)  # project overrides (SUPABASE_DB_URL etc.)
 
 SCHEMA = "gtm"
-HIDDEN = {"tenants", "chat_messages", "asset_files", "users", "sessions", "unipile_keys"}  # agent never reads/writes these directly
+HIDDEN = {"tenants", "chats", "chat_messages", "asset_files", "users", "sessions", "unipile_keys"}  # agent never reads/writes these directly
 ENGINE_OWNED = {"prospects", "touches", "audit_log"}  # readable, but only the engine writes them (see control.act)
 READONLY_COLS = {"id", "tenant_id", "created_at", "updated_at"}
 

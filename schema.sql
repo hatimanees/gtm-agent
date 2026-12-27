@@ -240,3 +240,19 @@ do $$ declare t text; begin
     execute format('grant select on cards.%I to gtm_cards', t);
   end loop;
 end $$;
+
+-- Chats: a strategy has many. The summary is rewritten after each turn (summarized_to = last message it covers) and is what other chats see.
+create table if not exists gtm.chats (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references gtm.tenants on delete cascade,
+  title text, summary text, summarized_to bigint not null default 0,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+create index if not exists chats_tenant_idx on gtm.chats (tenant_id);
+alter table gtm.chat_messages add column if not exists chat_id uuid references gtm.chats on delete cascade;
+create index if not exists chat_messages_chat_idx on gtm.chat_messages (chat_id);
+-- messages from before chats existed become the strategy's first chat
+insert into gtm.chats (tenant_id, created_at, updated_at) select tenant_id, min(created_at), max(created_at) from gtm.chat_messages m
+  where chat_id is null and not exists (select 1 from gtm.chats c where c.tenant_id = m.tenant_id) group by 1;
+update gtm.chat_messages m set chat_id = (select id from gtm.chats c where c.tenant_id = m.tenant_id order by updated_at desc limit 1)
+  where chat_id is null;

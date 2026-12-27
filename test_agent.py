@@ -334,3 +334,45 @@ def test_context_stays_small(world):
     print("\nsystem", len(agent.SYSTEM), "schema", len(db.schema_text()), "tools", decl, "state", len(json.dumps(control.snapshot(world.tid), default=str)))
     assert len(tools.TOOLS) <= 8 and decl < 7_400  # the 16 old tools took 7,400
     assert "status{new|active" in db.schema_text()
+
+
+def test_new_chat_keeps_strategy_and_other_chats_summary(world, monkeypatch):
+    import json
+    import uuid
+    db.insert("strategies", [{"name": "Signal-led", "messaging_pillars": ["zero missed leads"]}, {"name": "old one", "status": "archived"}])
+    db.q("insert into gtm.strategies (tenant_id, name) values (%s,'SECRET of another company')", (world.other,))
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    summary = NS(text=json.dumps({"title": "Tone", "summary": ["never mention pricing"]}))
+    seen = script(monkeypatch, reply("noted"), summary, reply("hello again"))
+    agent.run(world.tid, "never mention pricing", a)
+    r = agent.run(world.tid, "hi", b)  # chat a has no summary yet: it is made first
+    assert r["chat_id"] == b and "never mention pricing" in seen[2] and "zero missed leads" in seen[2]
+    assert "old one" not in seen[2] and "SECRET" not in seen[2]
+    assert [m["content"] for m in db.q("select content from gtm.chat_messages where chat_id=%s order by id", (b,))] == ["hi", "hello again"]
+    with pytest.raises(LookupError):
+        agent.run(world.other, "peek", a)
+    assert "chats(" not in db.schema_text()
+
+
+def test_long_chat_keeps_its_older_part(world, monkeypatch):
+    chat = agent._chat(world.tid, None)
+    for i in range(45):
+        db.q("insert into gtm.chat_messages (tenant_id, chat_id, role, content) values (%s,%s,'user',%s)", (world.tid, chat["id"], f"m{i}"))
+    db.q("update gtm.chats set summary='- budget is 5k', summarized_to=(select max(id) from gtm.chat_messages) where id=%s", (chat["id"],))
+    seen = script(monkeypatch, reply("ok"))
+    agent.run(world.tid, "go on")
+    assert "budget is 5k" in seen[0]
+
+
+def test_failed_summary_never_breaks_chat(world, monkeypatch):
+    import uuid
+    script(monkeypatch, reply("one"), RuntimeError("503"), reply("two"))
+    agent.run(world.tid, "x", str(uuid.uuid4()))
+    assert agent.run(world.tid, "y", str(uuid.uuid4()))["reply"] == "two"
+
+
+def test_old_messages_become_first_chat(world):
+    db.q("insert into gtm.chat_messages (tenant_id, role, content) values (%s,'user','before'), (%s,'user','theirs')", (world.tid, world.other))
+    db.migrate(), db.migrate()
+    rows = db.q("select c.tenant_id = m.tenant_id ok from gtm.chat_messages m join gtm.chats c on c.id=m.chat_id")
+    assert [r["ok"] for r in rows] == [True, True] and db.q("select count(*) n from gtm.chats")[0]["n"] == 2
