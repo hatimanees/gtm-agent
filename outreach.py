@@ -24,7 +24,7 @@ import tools
 import unipile
 from agent import MODEL, TZ, client
 
-REPLY_DELAY = (60, 180)                  # seconds before answering; the 5-min tick adds up to 5 min more
+REPLY_DELAY = (60, 180)                  # seconds before answering; _reply_arrived wakes the engine, so TICK adds nothing
 CAPS = {"linkedin_invite": 20, "linkedin": 40, "email": 40}  # per day, per sender account
 MIN_GAP = dt.timedelta(hours=2)          # never two unanswered sends to one person closer than this
 MAX_UNANSWERED = 7                       # hard stop on outbound touches without a reply
@@ -33,7 +33,8 @@ LIMIT_BOUNDS = {"linkedin_invite": (1, 50), "linkedin": (1, 150), "email": (1, 5
 SYNC_EVERY = dt.timedelta(hours=1)       # backstop poll; webhooks (registered automatically per key) are the fast path
 ACTIVE = ("new", "active", "engaged")
 TERMINAL = ("meeting", "not_interested", "do_not_contact", "completed", "bounced", "error")
-TICK = dt.timedelta(minutes=5)            # how often app.py runs tick()
+TICK = dt.timedelta(minutes=30)           # how often app.py runs tick(). Each run keeps the database awake 5+ min; the free plan has ~13h a day
+WAKE = threading.Event()                 # set = someone replied: app.py runs a tick once REPLY_DELAY has passed
 PER_TICK = 10                            # most prospects one strategy works per tick
 BOOKING_LINK = os.environ.get("BOOKING_LINK", "")
 
@@ -45,6 +46,7 @@ def _now():
 def _reply_arrived(p):
     """Queue an answer: due in a couple of minutes, any hour. Each further message restarts the delay."""
     _set(p["id"], reply_pending_at=_now(), next_action_at=_now() + dt.timedelta(seconds=random.randint(*REPLY_DELAY)))
+    WAKE.set()
 
 
 def _ts(s: str) -> dt.datetime:

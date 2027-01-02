@@ -23,7 +23,23 @@ import outreach
 import unipile
 
 app = FastAPI()
-db.migrate()
+_db_ready = threading.Event()
+
+
+def _start_db():
+    """Load the site even when the database is down, and keep trying to reach it."""
+    while True:
+        try:
+            db.migrate()
+            return _db_ready.set()
+        except db.Unavailable as e:
+            print("database not reachable at startup, retrying in a minute:", str(e)[:200])
+        if threading.current_thread() is threading.main_thread():
+            return threading.Thread(target=_start_db, daemon=True).start()
+        time.sleep(60)
+
+
+_start_db()
 
 DATA_TABLES = ["company_profiles", "competitors", "icps", "personas", "strategies",
                "asset_requests", "assets", "knowledge"]
@@ -55,6 +71,14 @@ def _session_user(token: str) -> str | None:
 
 
 @app.middleware("http")
+async def db_down(request: Request, call_next):
+    try:
+        return await auth(request, call_next)
+    except db.Unavailable as e:
+        print("database unavailable:", str(e)[:200])
+        return JSONResponse({"detail": "The database is unavailable right now. Nothing is lost; please try again in a few minutes."}, 503)
+
+
 async def auth(request: Request, call_next):
     path = request.url.path
     if path.startswith(OPEN_PATHS[1:]):
@@ -479,6 +503,7 @@ def prospect_op(pid: str, body: Op, bg: BackgroundTasks):
 
 @app.api_route("/api/tick", methods=["GET", "POST"])
 def tick(bg: BackgroundTasks):
+    db.q("select 1")  # unreachable = 503, which fails the GitHub job, and GitHub emails us
     bg.add_task(outreach.tick)  # return immediately; cron callers don't wait on LLM calls
     return {"queued": True}
 
@@ -490,7 +515,8 @@ async def unipile_webhook(request: Request, bg: BackgroundTasks, tenant: str | N
 
 
 def _scheduler():
-    """Every 5 min: run the tick and ping our own public URL so the free instance doesn't idle to sleep."""
+    """Run the tick every outreach.TICK, and shortly after a reply comes in."""
+    _db_ready.wait()
     url = os.environ.get("PUBLIC_URL")
     if url and TICK_TOKEN:
         try:
@@ -504,16 +530,31 @@ def _scheduler():
             print("webhook refresh failed:", e)
     while True:
         try:
-            print("tick:", outreach.tick())
-            if url:
-                httpx.get(f"{url}/healthz", timeout=30)
+            r = outreach.tick()
+            print("tick:", r)
+            if "skipped" in r:
+                outreach.WAKE.set()  # another tick holds the lock and may already be past a reply we were woken for
         except Exception as e:
             print("tick failed:", e)
-        time.sleep(300)
+        if outreach.WAKE.wait(outreach.TICK.total_seconds()):
+            outreach.WAKE.clear()  # before the delay: a reply that lands during it gets its own tick
+            time.sleep(outreach.REPLY_DELAY[1] + 5)
+
+
+def _keep_awake():
+    """Ping our own public URL so the free Render instance doesn't idle to sleep (15 min). Never touches the database."""
+    url = os.environ.get("PUBLIC_URL")
+    while url:
+        time.sleep(600)
+        try:
+            httpx.get(f"{url}/healthz", timeout=30)
+        except Exception as e:
+            print("keep-awake ping failed:", e)
 
 
 if os.environ.get("RUN_SCHEDULER") == "1":
     threading.Thread(target=_scheduler, daemon=True).start()
+    threading.Thread(target=_keep_awake, daemon=True).start()
 
 
 if __name__ == "__main__":

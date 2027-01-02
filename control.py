@@ -218,7 +218,7 @@ def act(tid, action: str, where: str, value: str | None = None, preview: bool = 
     if action in ("start", "resume", "instruct", "work_now", "set_email") or (action == "set_status" and value == "active"):
         out |= _work(tid, todo, value if action == "instruct" else None)
     if action == "research":
-        out["timing"] = (f"queued; about {max(5, -(-len(todo) // outreach.RESEARCH_PER_TICK) * 5)} minutes. It sends nothing and also runs while paused. "
+        out["timing"] = (f"queued; about {-(-len(todo) // outreach.RESEARCH_PER_TICK) * (outreach.TICK // dt.timedelta(minutes=1))} minutes. It sends nothing and also runs while paused. "
                          "The old research stays in use until then.")
     return {**out, "campaign_now": snapshot(tid)}
 
@@ -232,7 +232,7 @@ def _work(tid, ps, instruction) -> dict:
     if snap["blockers"]:
         return {"timing": "Nothing goes out yet: " + "; ".join(snap["blockers"])}
     w = outreach.window(tid)
-    rate = outreach.pace(tid, w, outreach._now()) * 12
+    rate = outreach.pace(tid, w, outreach._now()) * (dt.timedelta(hours=1) // outreach.TICK)
     threading.Thread(target=outreach.tick, daemon=True).start()
     return {"timing": f"{snap['prospects']['due_now']} are due now; the engine works about {rate} prospects an hour, so roughly "
                       f"{max(1, round(snap['prospects']['due_now'] / rate))} hour(s) of sending time. Daily caps still apply."}

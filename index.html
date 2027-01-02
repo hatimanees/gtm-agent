@@ -696,7 +696,8 @@ async function openProspect(id){
 }
 $("pdClose").onclick = () => { $("pd").close(); };
 $("pd").onclose = () => history.replaceState(null, "", location.pathname);
-setInterval(async () => { if(tab==="outreach" && tid && !document.hidden){ loadCards(); loadStatus(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); } }, 30000);
+// Refresh when you come back to the page, not on a timer: a tab left open would keep the free database awake all month.
+document.addEventListener("visibilitychange", async () => { if(tab==="outreach" && tid && !document.hidden){ loadCards(); loadStatus(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); } });
 if(location.hash.startsWith("#p=")){ document.querySelector('[data-tab=outreach]').click(); openProspect(location.hash.slice(3)).catch(() => history.replaceState(null, "", location.pathname)); }
 // ---------------------------------------------------------------- account
 const logoutIc = svg('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>');
@@ -727,7 +728,7 @@ function signInError(q){  // Unipile sends error_type / error_title / error_deta
   return "Unipile: " + title + (detail ? ". " + detail : "");
 }
 async function start(){
-  let me; try { me = await api("/api/me"); } catch { return; }
+  let me; try { me = await api("/api/me"); } catch(err){ if(err.message!=="Signed out"){ signedOut(); $("aErr").textContent = err.message; } return; }
   document.body.classList.remove("out");
   $("meMail").textContent = me.email; $("meAv").textContent = me.email[0].toUpperCase();
   tid = localStorage.tid; loadTenants();

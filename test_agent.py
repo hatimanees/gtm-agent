@@ -258,7 +258,9 @@ def test_pace_spreads_the_day():
     real = outreach.limits, outreach._used
     outreach.limits, outreach._used = (lambda t: {"per_day": {"email": 200}}), (lambda t, w: {"email": 0})
     try:
-        assert outreach.pace("t", w, at) == 3 and outreach.pace("t", w, at + dt.timedelta(hours=7, minutes=50)) == 10 and outreach.pace("t", None, at) == 10
+        assert outreach.pace("t", w, at) == 10 and outreach.pace("t", None, at) == 10  # 200 a day needs 13 per run: capped
+        outreach.limits = lambda t: {"per_day": {"email": 40}}
+        assert outreach.pace("t", w, at) == 3 and outreach.pace("t", w, at + dt.timedelta(hours=7, minutes=50)) == 10
     finally:
         outreach.limits, outreach._used = real
 
@@ -781,3 +783,69 @@ def test_old_messages_become_first_chat(world):
     db.migrate(), db.migrate()
     rows = db.q("select c.tenant_id = m.tenant_id ok from gtm.chat_messages m join gtm.chats c on c.id=m.chat_id")
     assert [r["ok"] for r in rows] == [True, True] and db.q("select count(*) n from gtm.chats")[0]["n"] == 2
+
+
+# ---------------------------------------------------------------- staying inside the free database allowance
+
+def _app(monkeypatch):
+    """Import app.py without its background threads."""
+    import importlib, sys, threading
+    monkeypatch.delenv("RUN_SCHEDULER", raising=False), monkeypatch.delenv("PUBLIC_URL", raising=False)
+    monkeypatch.setenv("TICK_TOKEN", "t")
+    started = []
+    with monkeypatch.context() as m:
+        m.setattr(threading, "Thread", lambda target, daemon: NS(start=lambda: started.append(target)))
+        sys.modules.pop("app", None)
+        return importlib.import_module("app"), started
+
+
+def test_used_up_allowance_reads_as_unavailable(world):
+    with pytest.raises(db.Unavailable):
+        db.q("do $$ begin raise exception 'compute time quota exceeded' using errcode = '53000'; end $$")
+    assert db.q("select 1 x")[0]["x"] == 1
+
+
+def test_reply_wakes_the_engine(world):
+    outreach.WAKE.clear()
+    outreach._reply_arrived(outreach._get(add(world.tid)[0]))
+    assert outreach.WAKE.is_set()
+
+
+def test_scheduler_sleeps_until_the_next_run_or_a_reply(world, monkeypatch):
+    import threading
+    app, _ = _app(monkeypatch)
+    ran, second, third = [], threading.Event(), threading.Event()
+
+    def tick():
+        ran.append(1)
+        if len(ran) == 2:
+            second.set()
+            return {"skipped": "tick already running"}  # must come back by itself, not in half an hour
+        if len(ran) == 3:
+            third.set()
+            raise SystemExit  # ends the thread
+        return {}
+    monkeypatch.setattr(outreach, "tick", tick), monkeypatch.setattr(outreach, "REPLY_DELAY", (0, -5))
+    outreach.WAKE.clear()
+    threading.Thread(target=app._scheduler, daemon=True).start()
+    assert not second.wait(1) and len(ran) == 1
+    outreach.WAKE.set()
+    assert second.wait(5) and third.wait(5)
+
+
+def test_site_loads_without_the_database_and_recovers(world, monkeypatch):
+    from fastapi.testclient import TestClient
+    db._conn.close()
+    monkeypatch.setenv("SUPABASE_DB_URL", "postgresql://postgres@127.0.0.1:1/none")
+    monkeypatch.setattr(db, "_down_until", 0.0)
+    app, started = _app(monkeypatch)
+    c = TestClient(app.app)
+    c.cookies.set("session", "x")
+    assert started == [app._start_db] and not app._db_ready.is_set()
+    assert c.get("/").status_code == c.get("/healthz").status_code == 200
+    for r in (c.get("/api/me"), c.post("/api/auth/login", json={"email": "a@x.io", "password": "password"}), c.post("/api/tick?token=t")):
+        assert r.status_code == 503 and "unavailable" in r.json()["detail"]
+    monkeypatch.setenv("SUPABASE_DB_URL", URL)
+    monkeypatch.setattr(db, "_down_until", 0.0)
+    app._start_db()
+    assert app._db_ready.is_set() and c.get("/api/me").status_code == 401

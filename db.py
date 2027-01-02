@@ -3,6 +3,7 @@ import contextvars
 import os
 import re
 import threading
+import time
 from pathlib import Path
 
 import psycopg
@@ -24,14 +25,33 @@ current_tenant: contextvars.ContextVar[str] = contextvars.ContextVar("current_te
 # ponytail: one shared connection behind a lock; swap for psycopg_pool if concurrent users matter.
 _conn = None
 _lock = threading.Lock()
+_down_until = 0.0
+
+
+class Unavailable(psycopg.OperationalError):
+    """The database can't be reached at all (down, or its monthly allowance is used up)."""
+
+
+def _connect():
+    """New connection, or Unavailable. After a failure, callers fail at once for 5s instead of each waiting out the timeout."""
+    global _down_until
+    if time.monotonic() < _down_until:
+        raise Unavailable("database unavailable")
+    try:
+        # prepare_threshold=None keeps it compatible with a transaction pooler. Keepalives: the connection now sits idle
+        # for up to half an hour, and a silently dropped one must fail fast, not hang the next query.
+        return psycopg.connect(os.environ["SUPABASE_DB_URL"], autocommit=True, row_factory=dict_row, prepare_threshold=None,
+                               connect_timeout=10, keepalives=1, keepalives_idle=60, keepalives_interval=10, keepalives_count=3,
+                               tcp_user_timeout=30000)
+    except psycopg.OperationalError as e:
+        _down_until = time.monotonic() + 5
+        raise Unavailable(f"database unavailable: {str(e)[:300]}") from e
 
 
 def _connection():
     global _conn
     if _conn is None or _conn.closed:
-        # prepare_threshold=None keeps it compatible with Supabase's transaction pooler
-        _conn = psycopg.connect(os.environ["SUPABASE_DB_URL"], autocommit=True,
-                                row_factory=dict_row, prepare_threshold=None)
+        _conn = _connect()
     return _conn
 
 
@@ -39,6 +59,10 @@ def q(query, params=None):
     with _lock:
         try:
             cur = _connection().execute(query, params)
+        except Unavailable:
+            raise
+        except psycopg.errors.InsufficientResources as e:  # Neon's "compute allowance used up", on a connection that was already open
+            raise Unavailable(f"database unavailable: {str(e)[:300]}") from e
         except psycopg.OperationalError:
             global _conn
             if _conn is not None and not _conn.closed:
@@ -223,7 +247,7 @@ def run_select(tenant_id: str, query: str, max_rows: int = 200) -> tuple[list[di
                 raise psycopg.OperationalError
             _ro_conn.execute("select 1")
         except psycopg.OperationalError:
-            _ro_conn = psycopg.connect(os.environ["SUPABASE_DB_URL"], autocommit=True, row_factory=dict_row, prepare_threshold=None)
+            _ro_conn = _connect()
         with _ro_conn.transaction():
             for stmt in ("set transaction read only", "set local statement_timeout = '5s'",
                          "set local search_path = cards", "set local role gtm_cards"):

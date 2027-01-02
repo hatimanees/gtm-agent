@@ -1,4 +1,5 @@
-# Backstop wake-up for the free Render instance; the app also ticks itself every 5 min while awake.
+# Backstop wake-up for the free Render instance; the app also ticks itself every 30 min while awake.
+# Fails (and GitHub emails the repo owner) when the app or its database is unreachable.
 name: outreach-tick
 on:
   schedule: [{cron: "*/30 * * * *"}]
