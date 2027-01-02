@@ -148,13 +148,15 @@ TOOLS = {
                             "properties": {"tz": {"type": "string", "description": "IANA, e.g. Africa/Cairo"}, "days": {"type": "array", "items": STR, "description": "Mon..Sun"},
                                            "start": {"type": "string", "description": "HH:MM"}, "end": STR}},
              limits={"type": "object", "description": "email 1-500/day, linkedin (messages) 1-150/day, linkedin_invite 1-50/day, min_gap_hours 0.5-720 (between messages to one person; 3 days = 72), "
-                                                      "max_unanswered 1-15 (messages per person without a reply). Daily caps count across all of this user's strategies.",
-                     "properties": {"email": INT, "linkedin": INT, "linkedin_invite": INT, "min_gap_hours": {"type": "number"}, "max_unanswered": INT}},
+                                                      "max_unanswered 1-15 (messages per person without a reply). Daily caps count across all of this user's strategies; a warming mailbox allows fewer. "
+                                                      "track_opens_pct 0-100: share of people whose emails carry open tracking. allow_unverified 1: also email addresses nobody can confirm (risks bounces).",
+                     "properties": {"email": INT, "linkedin": INT, "linkedin_invite": INT, "min_gap_hours": {"type": "number"}, "max_unanswered": INT, "track_opens_pct": INT, "allow_unverified": INT}},
              instructions={"type": "string", "description": "standing instructions for every prospect agent, FULL text; only to write them from scratch"},
              edit_instructions=_obj(["old_text", "new_text"], old_text={"type": "string", "description": "exact snippet to replace; empty = append new_text"}, new_text=STR),
              replan_now={"type": "boolean", "description": "wake everyone now to re-plan (may send); otherwise changes apply at each next check-in"},
              email_account={"type": "string", "description": "connected mailbox name to send from; '' = none"},
-             linkedin_account=STR, booking_url=STR, alert_webhook={"type": "string", "description": "Slack or Discord webhook URL for alerts; '' = none"})),
+             linkedin_account=STR, booking_url=STR, tracking_domain={"type": "string", "description": "own domain for open tracking; '' = off"},
+             resume_mailbox={"type": "boolean", "description": "restart a mailbox stopped for bounces or spam, from the lowest daily amount; only after the user confirms the cause is fixed"}, alert_webhook={"type": "string", "description": "Slack or Discord webhook URL for alerts; '' = none"})),
     "save": (save,
         "Write the strategy tables, assets (delete only) and dashboard_cards. op insert: rows. op update: id + values. op edit: id + column + "
         "old_text (exact, unique) + new_text; use it for any partial change to existing text or JSON. op delete: id, only when the user asked. "

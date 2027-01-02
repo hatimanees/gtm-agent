@@ -248,6 +248,24 @@ alter table gtm.tenants add column if not exists paused_reason text;    -- set w
 alter table gtm.tenants add column if not exists alert_webhook_enc text; -- Slack/Discord webhook for alerts (Fernet-encrypted)
 alter table gtm.tenants add column if not exists rule_gaps jsonb;       -- requirements in the instructions that no setting or rule enforces
 
+-- Mailbox health (mailbox.py): which mailbox sent each email, opens, address checks, and one row per sending mailbox.
+alter table gtm.touches add column if not exists account text;          -- sending mailbox (Unipile account id)
+alter table gtm.touches add column if not exists track_id uuid;         -- set = this email carried the open-tracking image
+alter table gtm.touches add column if not exists opened_at timestamptz; -- first open that did not look automated
+alter table gtm.touches add column if not exists opens int not null default 0;
+alter table gtm.touches add column if not exists bot_opens int not null default 0;
+create unique index if not exists touches_track_uq on gtm.touches (track_id) where track_id is not null;
+create index if not exists touches_account_idx on gtm.touches (account, created_at) where account is not null;
+alter table gtm.prospects add column if not exists email_check jsonb;   -- {address, verdict: ok|bad|risky, raw, at}
+alter table gtm.tenants add column if not exists tracking_domain text;  -- own open-tracking domain; null = opens are not tracked
+alter table gtm.users add column if not exists mailreach_key_enc text;  -- inbox tests (Fernet-encrypted)
+create table if not exists gtm.mailboxes (
+  account_id text primary key,
+  since timestamptz not null default '2000-01-01',  -- bounces and the ramp count from here; a person resuming the mailbox moves it
+  dns jsonb, test jsonb,
+  problem text                                       -- kind of problem the owner was last told about
+);
+
 -- What agent-written SQL can see: this tenant's rows only. The tenant is found by an unguessable key, so changing the setting
 -- can't reach another company. No credentials, sessions, chat or file contents here.
 alter table gtm.tenants add column if not exists card_key uuid not null default gen_random_uuid();

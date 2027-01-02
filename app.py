@@ -19,6 +19,7 @@ import agent
 import assets
 import control
 import db
+import mailbox
 import outreach
 import unipile
 
@@ -220,13 +221,14 @@ def chat_stop(tid: str):
 class Settings(BaseModel):
     outreach_paused: bool | None = None  # saved as control.settings' `paused`
     booking_url: str | None = None  # "" clears it
+    tracking_domain: str | None = None  # "" turns open tracking off
 
 
 @app.patch("/api/tenants/{tid}")
 def tenant_settings(tid: str, body: Settings):
     _tenant(tid)
     try:
-        control.settings(tid, actor="user", paused=body.outreach_paused, booking_url=body.booking_url)
+        control.settings(tid, actor="user", paused=body.outreach_paused, booking_url=body.booking_url, tracking_domain=body.tracking_domain)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return db.q(f"select {TENANT_COLS} from gtm.tenants where id=%s", (tid,))[0]
@@ -273,7 +275,24 @@ def _hook_url(uid) -> str | None:
 
 
 def _integration(uid) -> dict:
-    return unipile.settings(unipile.user_cfg(uid))
+    return {**unipile.settings(unipile.user_cfg(uid)),
+            "mailreach": bool(db.q("select 1 from gtm.users where id=%s and mailreach_key_enc is not null", (uid,)))}
+
+
+class MailreachKey(BaseModel):
+    api_key: str  # "" removes it
+
+
+@app.put("/api/integrations/mailreach")
+def set_mailreach(body: MailreachKey):
+    key = body.api_key.strip()
+    if key:
+        try:
+            mailbox.check_key(key)
+        except Exception as e:
+            raise HTTPException(400, f"MailReach rejected that key: {str(e)[:200]}")
+    db.q("update gtm.users set mailreach_key_enc=%s where id=%s", (unipile.encrypt(key) if key else None, current_user.get()))
+    return _integration(current_user.get())
 
 
 def _own_key(kid: str) -> dict:
@@ -442,6 +461,31 @@ def start_prospects(tid: str):
 def campaign_status(tid: str):
     _tenant(tid)
     return control.snapshot(tid)
+
+
+@app.get("/api/tenants/{tid}/mailbox")
+def mailbox_status(tid: str):
+    _tenant(tid)
+    return control.mailbox_card(tid)
+
+
+@app.post("/api/tenants/{tid}/mailbox/{op}")
+def mailbox_op(tid: str, op: str):
+    _tenant(tid)
+    try:
+        if op == "resume":
+            control.resume_mailbox(tid, actor="user")
+        elif op == "test":
+            box = outreach.health(tid, fresh=True).get("mailbox")
+            if not box:
+                raise ValueError("no working email account is picked for this strategy")
+            mailbox.start_test(tid, box)
+            control.audit(tid, "user", "inbox test started", {"mailbox": box["address"]})
+        else:
+            raise ValueError("unknown op")
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(400, str(e)[:300])
+    return control.mailbox_card(tid)
 
 
 @app.get("/api/tenants/{tid}/prospects")

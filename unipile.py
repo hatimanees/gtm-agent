@@ -5,6 +5,7 @@ import base64
 import datetime as dt
 import functools
 import hashlib
+import html
 import os
 import re
 from urllib.parse import unquote
@@ -227,10 +228,19 @@ def li_messages(chat_id: str, limit: int = 30) -> list[dict]:
     return _as("linkedin", "GET", f"/chats/{chat_id}/messages", params={"limit": limit})["data"]
 
 
-def send_email(to: str, name: str | None, subject: str, text: str, reply_to_id: str | None = None,
-               attachments: list[dict] | None = None) -> str:
-    body = {"to": [{"email": to, **({"display_name": name} if name else {})}], "subject": subject, "plain_text": text,
-            **({"attachments": attachments} if attachments else {})}
+def to_html(text: str) -> str:
+    """The same plain-looking email as HTML, which open tracking needs."""
+    linked = re.sub(r"https?://[^\s<]+[^\s<.,;:!?)\]]", lambda m: f'<a href="{m[0]}">{m[0]}</a>', html.escape(text))
+    return "<div>" + linked.replace("\n", "<br>") + "</div>"
+
+
+def send_email(to: str | list[str], name: str | None, subject: str, text: str, reply_to_id: str | None = None,
+               attachments: list[dict] | None = None, track: tuple[str, str] | None = None) -> str:
+    """track = (label that comes back with each open, our own tracking domain)."""
+    body = {"to": [{"email": a, **({"display_name": name} if name else {})} for a in ([to] if isinstance(to, str) else to)],
+            "subject": subject, "plain_text": text, **({"attachments": attachments} if attachments else {})}
+    if track:
+        body |= {"html": to_html(text), "tracking_options": {"opens": True, "label": track[0], "custom_domain": track[1]}}
     if reply_to_id:
         body["reply_to_provider_id"] = reply_to_id
     return _as("email", "POST", "/emails/send", json=body).get("id")
@@ -295,4 +305,5 @@ if __name__ == "__main__":
     assert li_public_id("https://www.linkedin.com/in/mohd-saayem/") == "mohd-saayem"
     assert li_public_id("linkedin.com/in/j%C3%B6rg?trk=x") == "jörg"
     assert li_public_id("https://example.com") is None
+    assert to_html("a <b> & c\nsee https://x.io/p?a=1&b=2.") == '<div>a &lt;b&gt; &amp; c<br>see <a href="https://x.io/p?a=1&amp;b=2">https://x.io/p?a=1&amp;b=2</a>.</div>'
     print("unipile self-check ok")

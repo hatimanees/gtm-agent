@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 
 import db
+import mailbox
 import outreach
 import unipile
 
@@ -48,12 +49,36 @@ def query(tid, sql: str) -> dict:
     return {**res, "rows": out}
 
 
+def opens(tid) -> dict:
+    """Open rate, and replies with and without tracking among people first emailed since tracking began. Automated opens are excluded."""
+    r = db.q("""with first as (select prospect_id, min(created_at) at, bool_or(track_id is not null) tracked, bool_or(opened_at is not null) opened
+                               from gtm.touches where tenant_id=%(t)s and channel='email' and direction='out' group by 1),
+                     f as (select *, exists (select 1 from gtm.touches i where i.prospect_id=first.prospect_id and i.direction='in' and i.channel='email') replied
+                           from first where at >= (select min(created_at) from gtm.touches where tenant_id=%(t)s and track_id is not null))
+                select (select count(*) from first where tracked) tracked_people, (select count(*) from first where opened) opened_people,
+                       count(*) filter (where tracked) with_tracking, count(*) filter (where tracked and replied) with_tracking_replied,
+                       count(*) filter (where not tracked) without_tracking, count(*) filter (where not tracked and replied) without_tracking_replied from f""", {"t": tid})[0]
+    domain = db.q("select tracking_domain d from gtm.tenants where id=%s", (tid,))[0]["d"]
+    return {"tracking": f"on for {outreach.limits(tid)['track_opens_pct']}% of people via {domain}" if domain else "off: needs a tracking domain", **r,
+            "open_rate": round(r["opened_people"] / r["tracked_people"], 3) if r["tracked_people"] else None,
+            "note": "a trend, not a fact: some mail apps load images by themselves, others block them"}
+
+
+def mailbox_card(tid) -> dict:
+    """What the mailbox card on the Outreach tab shows. Also picks up a finished inbox test."""
+    box = outreach.health(tid).get("mailbox")
+    if box:
+        mailbox.poll_test(tid, box)
+    return {"mailbox": outreach.mailbox_state(tid, outreach.window(tid)), "opens": opens(tid), "mailreach": bool(mailbox.mailreach_key(tid)),
+            "checked": {r["v"]: r["n"] for r in db.q("select email_check->>'verdict' v, count(*) n from gtm.prospects where tenant_id=%s and email_check is not null group by 1", (tid,))}}
+
+
 def snapshot(tid) -> dict:
     """The true state of the campaign right now."""
     t = db.q("select outreach_paused, paused_reason, booking_url, send_blocked, rule_gaps, alert_webhook_enc is not null hook from gtm.tenants where id=%s", (tid,))[0]
     w, L, h, now = outreach.window(tid), outreach.limits(tid), outreach.health(tid), outreach._now()
     tz = w["tz"] if w else outreach.TZ.key
-    broken, hold = None, {}
+    broken, hold, warnings = None, {}, []
     try:
         hold = outreach.held(tid)
     except outreach.RuleBroken as e:
@@ -84,7 +109,10 @@ def snapshot(tid) -> dict:
                    group by 1 order by 1 desc limit 10""", (tz, tid))
     fmt = lambda x: f"{x.astimezone(ZoneInfo(tz)):%a %d %b %Y %H:%M}" if x else None
     p["next_check_in"], s["first_sent"], s["last_sent"] = fmt(p["next_check_in"]), fmt(s["first_sent"]), fmt(s["last_sent"])
-    blockers = []
+    blockers, m = [], outreach.mailbox_state(tid, w)
+    if m and m["problem"]:
+        text = f"the mailbox is stopped: {m['problem']}" + ("; fix the cause, then resume the mailbox" if m["can_resume"] else "; it starts again by itself once that is fixed")
+        (blockers if h["linkedin"] != "ok" else warnings).append(text)
     if t["outreach_paused"]:
         blockers.append("the whole strategy is PAUSED")
         if t["paused_reason"]:
@@ -95,7 +123,8 @@ def snapshot(tid) -> dict:
         blockers.append(h["problem"])
     if not outreach.is_open(w, now):
         blockers.append(f"outside sending hours until {fmt(outreach.next_open(w, now))} (replies are still answered)")
-    warnings = []
+    if m and m["status"] == "Warming":
+        warnings.append(f"the mailbox is warming up: at most {m['cap']} emails today ({m['sent_today']} sent), growing to {mailbox.FULL} a day over about 4 weeks of sending")
     if not blockers and h["problem"]:
         warnings.append(h["problem"])
     if p["emailed"] >= 20 and p["bounced"] / p["emailed"] > 0.05:
@@ -130,7 +159,8 @@ def snapshot(tid) -> dict:
             "limits": {**L, "sending_hours": outreach.window_text(w)}, "rules": rules,
             "not_enforced": gaps if t["rule_gaps"] is not None or not outreach._instructions(tid) else "not checked yet: compare the instructions with limits and rules yourself",
             "alerts_go_to": "webhook" if t["hook"] else "owner's email, sent from the strategy's own mailbox (nothing arrives if that mailbox is down)", "accounts": {k: h[k] for k in ("email", "linkedin")},
-            "booking_url": t["booking_url"]}
+            "booking_url": t["booking_url"],
+            "mailbox": m and {k: m[k] for k in ("address", "status", "problem", "cap", "sent_today", "last_30_days", "inbox_test")}, "opens": opens(tid)}
 
 
 # ---------------------------------------------------------------- do
@@ -294,7 +324,8 @@ forget or misjudge them; only the ENFORCED part is guaranteed. List each require
 Only these kinds of requirement count: when messages may go out, spacing, how many per day or per person, who must not be contacted, when to
 stop, exact things every message must or must never contain, and subject line or thread structure. Tone, angle, positioning, examples and
 the content of each step are guidance: never list them. A stricter enforced value is not a contradiction. A range (3-4 days) is covered by a
-minimum gap equal to its lower end. Messages are always plain text without HTML or images: that is covered. Spreading sends over the day is covered by sending hours. An email-only campaign is covered when only a
+minimum gap equal to its lower end. Messages always look like plain text. If open_tracking is off they have no HTML or images at all: that is covered. If it is on,
+part of them are simple HTML with a hidden tracking image, which contradicts a demand for plain text only, no HTML, no images or no tracking (fix: limits.track_opens_pct 0). Spreading sends over the day is covered by sending hours. An email-only campaign is covered when only a
 mailbox is connected. Nothing missing: empty list."""
 
 GAPS_SCHEMA = {"type": "object", "properties": {"gaps": {"type": "array", "items": {"type": "object", "properties": {
@@ -318,7 +349,7 @@ def check_gaps(tid) -> dict:
         else:
             L, w, h = outreach.limits(tid), outreach.window(tid), outreach.health(tid)
             enforced = {"sending_hours": outreach.window_text(w) if w else "NONE SET (sends at any hour, any day)", **L,
-                        "min_gap_days": round(L["min_gap_hours"] / 24, 1), "connected_channels": [k for k in ("email", "linkedin") if h[k] != "no account picked"],
+                        "open_tracking": opens(tid)["tracking"], "min_gap_days": round(L["min_gap_hours"] / 24, 1), "connected_channels": [k for k in ("email", "linkedin") if h[k] != "no account picked"],
                         "rules": [{k: r[k] for k in ("kind", "name", "rule")} for r in outreach.rules(tid)]}
             gaps = outreach._llm(GAPS, f"ENFORCED:\n{json.dumps(enforced, default=str)}\n\nINSTRUCTIONS:\n{text}", GAPS_SCHEMA)["gaps"][:10]
     except Exception as e:  # the change itself is saved; say that this check didn't happen
@@ -332,6 +363,37 @@ def _webhook(url: str) -> str | None:
     if url and not re.match(r"https://(hooks\.slack\.com/|discord(app)?\.com/api/webhooks/)\S+$", url):  # never an address the server could be tricked into calling
         raise ValueError("alert_webhook must be a Slack (https://hooks.slack.com/...) or Discord (https://discord.com/api/webhooks/...) webhook URL")
     return url or None
+
+
+TRACK_TARGET = "track.lnk-fllw.com"
+
+
+def _tracking_domain(v: str) -> str | None:
+    """Only a hostname that already points at Unipile's tracker: a wrong one would make every tracked email fail."""
+    v = re.sub(r"^https?://|/.*$", "", v.strip().lower())
+    if not v:
+        return None
+    if not re.fullmatch(r"([a-z0-9-]+\.){2,}[a-z]{2,}", v):
+        raise ValueError("the tracking domain must look like track.yourcompany.com")
+    try:
+        got = mailbox._http.get("https://dns.google/resolve", params={"name": v, "type": "CNAME"}).json().get("Answer") or []
+    except Exception as e:
+        raise ValueError(f"couldn't look up {v}; try again") from e
+    if not any(a["data"].rstrip(".").lower() == TRACK_TARGET for a in got if a.get("type") == 5):
+        raise ValueError(f"{v} doesn't point to {TRACK_TARGET} yet. Add a CNAME record for it, then verify and enable the domain in Unipile "
+                         "(Configuration, Custom domains, Email tracking domains), then save it here. New DNS records can take a few hours.")
+    return v
+
+
+def resume_mailbox(tid, actor: str = "agent") -> dict:
+    m = outreach.mailbox_state(tid, outreach.window(tid))
+    if not m or not m["can_resume"]:
+        raise ValueError("the mailbox isn't stopped" if not m or not m["problem"] else f"{m['problem']}: it starts again by itself once that is fixed")
+    mailbox.resume(m["id"])
+    audit(tid, actor, "mailbox resumed", {"mailbox": m["address"], "was": m["problem"]})
+    db.q("update gtm.prospects set next_action_at=now() where tenant_id=%s and not paused and status in ('new','active','engaged') "
+         "and next_action_at > now() and next_action_at < now() + interval '6 hours'", (tid,))  # people set aside while it was stopped
+    return outreach.mailbox_state(tid, outreach.window(tid))
 
 
 def _account(tid, kind: str, want: str) -> str | None:
@@ -359,7 +421,7 @@ def _window(v) -> dict | None:
 def settings(tid, actor: str = "agent", replan_now: bool = False, **kw) -> dict:
     """Change strategy-wide settings. Everything is checked before anything is saved."""
     kw = {k: v for k, v in kw.items() if v is not None}
-    cur = db.q("select outreach_paused paused, booking_url, outreach_instructions instructions, send_window, outreach_limits, "
+    cur = db.q("select outreach_paused paused, booking_url, tracking_domain, outreach_instructions instructions, send_window, outreach_limits, "
                "unipile_email_account email_account, unipile_linkedin_account linkedin_account from gtm.tenants where id=%s", (tid,))[0]
     new = {}
     if "paused" in kw:
@@ -369,6 +431,9 @@ def settings(tid, actor: str = "agent", replan_now: bool = False, **kw) -> dict:
         if url and not url.startswith(("https://", "http://")):
             raise ValueError("booking link must start with https://")
         new["booking_url"] = url or None
+    if "tracking_domain" in kw:
+        new["tracking_domain"] = _tracking_domain(kw.pop("tracking_domain"))
+    wake_box = kw.pop("resume_mailbox", False)
     if "instructions" in kw:
         new["instructions"] = kw.pop("instructions").strip() or None
     if "edit_instructions" in kw:
@@ -389,6 +454,8 @@ def settings(tid, actor: str = "agent", replan_now: bool = False, **kw) -> dict:
     lim = kw.pop("limits", None)
     if kw:
         raise ValueError(f"unknown setting(s) {list(kw)}")
+    if wake_box:
+        resume_mailbox(tid, actor)
     if lim:  # validates every value before it writes
         before = outreach.limits(tid)
         after = outreach.set_outreach_limits(tid, **lim)
@@ -408,8 +475,8 @@ def settings(tid, actor: str = "agent", replan_now: bool = False, **kw) -> dict:
         audit(tid, actor, "settings", {k: {"old": cur[k], "new": v} for k, v in changed.items()})
     if {"email_account", "linkedin_account"} & set(changed):
         outreach.health(tid, fresh=True)
-    names = sorted(changed) + (["limits"] if lim else []) + (["alert_webhook"] if hook is not False else [])
-    gaps = check_gaps(tid) if {"instructions", "send_window", "limits"} & set(names) or changed.get("paused") is False else {}
+    names = sorted(changed) + (["limits"] if lim else []) + (["alert_webhook"] if hook is not False else []) + (["mailbox resumed"] if wake_box else [])
+    gaps = check_gaps(tid) if {"instructions", "send_window", "limits", "tracking_domain"} & set(names) or changed.get("paused") is False else {}
     out = {"changed": names, **gaps, "campaign_now": snapshot(tid)}
     if hook:
         out["test_alert"] = outreach.alert(tid, f"test:{outreach._now().timestamp()}", "Alerts for this campaign will arrive here.")

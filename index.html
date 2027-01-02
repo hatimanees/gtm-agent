@@ -246,6 +246,7 @@
     <section id="outreach">
       <div class="card row" id="pauseCard"></div>
       <div class="card" id="unipileCard"></div>
+      <div class="card" id="boxCard" hidden></div>
       <div class="card">
         <h3>Add prospects</h3>
         <p class="muted" style="margin-top:2px;font-size:12.5px">CSV or Excel. Any columns; it looks for name, email, LinkedIn URL, company, title (an "objective" column overrides per row).</p>
@@ -427,7 +428,7 @@ async function loadPanel(){
   if(tab==="assets"){ $("bookUrl").value = cur().booking_url || ""; }
   if(tab==="assets") renderAssets(await api(`/api/tenants/${tid}/data`));
   if(tab==="playbook"){ const [d, pb] = await Promise.all([api(`/api/tenants/${tid}/data`), api(`/api/tenants/${tid}/playbook`)]); renderPlaybook(d, pb); }
-  if(tab==="outreach"){ status = null; prospects = []; renderPause(); loadStatus(); loadUnipile(); loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); }
+  if(tab==="outreach"){ status = null; prospects = []; renderPause(); loadStatus(); loadUnipile(); loadBox(); loadCards(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); }
 }
 async function refresh(){
   if(!tid){ hello(); return; }
@@ -455,9 +456,38 @@ function renderUnipile(s, msg=""){
     <div class="row" style="margin-top:10px"><button class="btn primary sm" onclick="showIntg(true)">${I.plug}Open integrations</button></div>`;
   if(ready) $("uAcct").onclick = async e => {
     e.target.disabled = true;
-    try { renderUnipile(await json(`/api/tenants/${tid}/unipile`, {linkedin_account:$("uLi").value, email_account:$("uEm").value}, "PUT"), "Saved."); }
+    try { renderUnipile(await json(`/api/tenants/${tid}/unipile`, {linkedin_account:$("uLi").value, email_account:$("uEm").value}, "PUT"), "Saved."); loadBox(); loadStatus(); }
     catch(err){ $("uMsg").textContent = "Error: " + err.message; e.target.disabled = false; }
   };
+}
+
+async function loadBox(){ const t = tid; try { const b = await api(`/api/tenants/${t}/mailbox`); if(t===tid) renderBox(b); } catch { $("boxCard").hidden = true; } }
+function renderBox(b, msg=""){
+  const m = b.mailbox, el = $("boxCard"); el.hidden = !m; if(!m) return;
+  const pct = x => Math.round(x*100) + "%", s = m.last_30_days, d = m.dns || {}, t = m.inbox_test, o = b.opens, yes = (v, n) => `${n} ${v ? "ok" : v===false ? "missing" : "not confirmed"}`;
+  const line = (k, v) => `<div class="row" style="align-items:baseline;gap:10px;margin-top:8px;font-size:13px"><span class="muted" style="width:120px;flex:none">${k}</span><span style="flex:1;min-width:0">${v}</span></div>`;
+  const test = !t ? (b.mailreach ? "Not run yet" : "Needs a MailReach key (Integrations page)") : t.error ? "Failed: " + esc(t.error) : t.running ? "Running, results in about 5 minutes"
+    : `${t.inbox} inbox, ${t.other_tabs} other tabs, ${t.spam} spam, ${t.missing} missing (${fmt(t.started_at)})`;
+  el.innerHTML = `<div class="row"><h3>Mailbox health</h3><span class="pill ${m.status==="Ready" ? "f-done" : m.status==="Stop" ? "f-action" : "f-info"}">${m.status==="Stop" ? "Stopped" : m.status}</span>
+      <span class="muted" style="margin-left:auto;font-size:12.5px;overflow-wrap:anywhere">${esc(m.address || "")}</span></div>
+    ${m.problem ? `<p class="auth-err" style="margin-top:6px;font-size:12.5px">Not sending: ${esc(m.problem)}. Replies are still answered.</p>` : ""}
+    ${line("Today", `${m.sent_today} of ${m.cap} emails${m.status==="Warming" ? ", warming up to 40 a day" : ""}`)}
+    ${line("Last 30 days", s.people ? `${s.people} people emailed, ${s.bounced} bounced (${pct(s.bounced/s.people)}), ${s.replied} replied` : "No emails counted yet")}
+    ${line("Domain", d.domain ? [yes(d.spf,"SPF"), yes(d.dkim,"DKIM"), yes(d.dmarc,"DMARC"), d.blocklisted ? "on the Spamhaus blocklist" : d.blocklisted===false ? "not blocklisted" : "blocklist not checked"].join(" · ") : "Not checked")}
+    ${line("Inbox test", test)}
+    ${line("Opens", o.tracked_people ? `${o.opened_people} of ${o.tracked_people} tracked people (${pct(o.open_rate)}). A trend, not exact.` : esc(o.tracking[0].toUpperCase() + o.tracking.slice(1)))}
+    ${line("Addresses", ["ok","bad","risky"].some(k=>b.checked[k]) ? `${b.checked.ok||0} exist, ${b.checked.bad||0} don't, ${b.checked.risky||0} can't be confirmed` : "Each one is checked right before its first email")}
+    <div class="row" style="margin-top:12px">
+      ${m.can_resume ? `<button class="btn sm" data-box="resume">Resume mailbox</button>` : ""}
+      ${b.mailreach ? `<button class="btn sm" data-box="test" ${t?.running ? "disabled" : ""}>Run inbox test</button>` : ""}
+      <button class="btn sm" id="trackBtn">Tracking domain</button></div>
+    <div class="msgline" id="boxMsg">${esc(msg)}</div>`;
+  const ask = {resume: "Resume this mailbox? Only do this once the cause is fixed. It starts again at 5 emails a day.",
+    test: "Run an inbox test? It uses one MailReach credit and sends a copy of your latest email, with the person's name and company removed, to MailReach's test inboxes."};
+  el.querySelectorAll("[data-box]").forEach(x => x.onclick = async () => { if(!confirm(ask[x.dataset.box])) return; x.disabled = true;
+    try { renderBox(await json(`/api/tenants/${tid}/mailbox/${x.dataset.box}`, {}), x.dataset.box==="test" ? "Test sent. Come back in about 5 minutes." : "Resumed."); loadStatus(); } catch(err){ $("boxMsg").textContent = "Error: " + err.message; x.disabled = false; } });
+  $("trackBtn").onclick = async () => { const v = prompt("Your open-tracking domain, e.g. track.yourcompany.com. It needs a CNAME record to track.lnk-fllw.com and must be verified and enabled in Unipile first. Leave empty to turn tracking off."); if(v===null) return;
+    $("boxMsg").textContent = "Checking…"; try { await setTenant({tracking_domain: v}); await loadBox(); $("boxMsg").textContent = "Saved."; } catch(err){ $("boxMsg").textContent = "Error: " + err.message; } };
 }
 
 function showIntg(on, msg="", err=""){
@@ -505,6 +535,11 @@ function renderIntg(s, msg="", err=""){
       </div>
       <div id="iMsg" class="msgline">${esc(msg)}</div></div>
     <div class="grid2">${card("linkedin","in","#0a66c2","LinkedIn","Connection requests and DMs.","Connect LinkedIn")}${card("email","@","#b3261e","Email","Gmail, Outlook or any IMAP mailbox.","Connect Gmail or mailbox")}</div>
+    <div class="card"><div class="prov"><span class="tile" style="background:#1f6f5c">M</span>
+      <div style="flex:1;min-width:0"><h3>MailReach <span class="muted" style="font-weight:400">(optional)</span></h3><div class="muted" style="font-size:12.5px">Tests whether your emails land in the inbox or in spam, once a week and on demand. Keep its own warm-up turned off.</div></div>
+      <span class="pill ${s.mailreach ? "f-done" : ""}">${s.mailreach ? "Connected" : "Not connected"}</span></div>
+      <div class="row" style="margin-top:12px">${s.mailreach ? `<button class="btn ghost sm" id="mrOff">Remove</button>` : `<input class="input" type="password" id="mrKey" autocomplete="off" style="flex:1;min-width:200px" aria-label="MailReach API key" placeholder="Paste your MailReach API key">
+        <button class="btn" id="mrSave">Connect</button>`}</div></div>
     <p class="note">Connected accounts belong to you, so any of your strategies can use them. Nothing sends until a strategy picks an account and has prospects.</p>`;
   const go = async (btn, path, body, method="POST", done="") => {
     btn.disabled = true;
@@ -512,6 +547,8 @@ function renderIntg(s, msg="", err=""){
     catch(err){ $("iMsg").textContent = "Error: " + err.message; btn.disabled = false; }
   };
   $("iSave").onclick = e => { const k = $("iKey").value.trim(); if(k) go(e.target, "/api/integrations/keys", {api_key:k, label:$("iLabel").value.trim()||null}, "POST", "Key added."); };
+  if(s.mailreach) $("mrOff").onclick = e => go(e.target, "/api/integrations/mailreach", {api_key:""}, "PUT", "MailReach removed.");
+  else $("mrSave").onclick = e => { const k = $("mrKey").value.trim(); if(k) go(e.target, "/api/integrations/mailreach", {api_key:k}, "PUT", "MailReach connected."); };
   const q = sel => $("intgBody").querySelectorAll(sel);
   q("[data-rm]").forEach(b => b.onclick = () => confirm("Remove this Unipile key? Strategies using its accounts stop sending on them.") && go(b, `/api/integrations/keys/${b.dataset.rm}`, {}, "DELETE", "Key removed."));
   q("[data-retry]").forEach(b => b.onclick = () => go(b, `/api/integrations/keys/${b.dataset.retry}/webhook`, {}, "POST", "Retried."));
@@ -697,7 +734,7 @@ async function openProspect(id){
 $("pdClose").onclick = () => { $("pd").close(); };
 $("pd").onclose = () => history.replaceState(null, "", location.pathname);
 // Refresh when you come back to the page, not on a timer: a tab left open would keep the free database awake all month.
-document.addEventListener("visibilitychange", async () => { if(tab==="outreach" && tid && !document.hidden){ loadCards(); loadStatus(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); } });
+document.addEventListener("visibilitychange", async () => { if(tab==="outreach" && tid && !document.hidden){ loadBox(); loadCards(); loadStatus(); renderProspects(await api(`/api/tenants/${tid}/prospects`)); } });
 if(location.hash.startsWith("#p=")){ document.querySelector('[data-tab=outreach]').click(); openProspect(location.hash.slice(3)).catch(() => history.replaceState(null, "", location.pathname)); }
 // ---------------------------------------------------------------- account
 const logoutIc = svg('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>');

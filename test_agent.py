@@ -19,6 +19,7 @@ import db  # noqa: E402
 assert os.environ["SUPABASE_DB_URL"] == URL, "a .env file overrode the test database"
 import agent  # noqa: E402
 import control  # noqa: E402
+import mailbox  # noqa: E402
 import outreach  # noqa: E402
 import tools  # noqa: E402
 import unipile  # noqa: E402
@@ -83,6 +84,20 @@ def world(monkeypatch):
         return {k: (v(prompt) if callable(v) else v) for k, v in w.llm.items()}
     monkeypatch.setattr(outreach, "_llm", llm)
     monkeypatch.setattr(unipile, "call", call)
+    # a warmed-up mailbox on a healthy domain, and addresses that exist, unless a test says otherwise
+    w.addr, w.checked, w.dns = {}, [], {"spf": True, "dmarc": True, "dkim": True, "blocklisted": None}
+
+    def check_address(email):
+        w.checked.append(email)
+        got = w.addr.get(email, w.addr.get("*", ("ok", "valid")))
+        if isinstance(got, Exception):
+            raise got
+        return got
+    monkeypatch.setattr(mailbox, "check_address", check_address)
+    monkeypatch.setattr(mailbox, "check_domain", lambda d, p: {"domain": d, "at": outreach._now().isoformat(), **w.dns})
+    w.ramp = mailbox.ramp_cap
+    monkeypatch.setattr(mailbox, "ramp_cap", lambda days: 500)
+    monkeypatch.setitem(outreach.CAPS, "email", 500)
     monkeypatch.setattr(outreach, "_decide", decide)
     monkeypatch.setattr(outreach, "research", lambda p: outreach._set(p["id"], research={}))
     for mod in (control, agent):
@@ -255,14 +270,17 @@ def test_sending_hours_hold_everyone_but_replies(world):
 def test_pace_spreads_the_day():
     w = {"tz": "UTC", "days": list(range(7)), "start": "09:00", "end": "17:00"}
     at = dt.datetime(2026, 12, 28, 9, tzinfo=dt.timezone.utc)
-    real = outreach.limits, outreach._used
+    real = outreach.limits, outreach._used, outreach.mailbox_state
     outreach.limits, outreach._used = (lambda t: {"per_day": {"email": 200}}), (lambda t, w: {"email": 0})
+    outreach.mailbox_state = lambda t, w: None
     try:
         assert outreach.pace("t", w, at) == 10 and outreach.pace("t", None, at) == 10  # 200 a day needs 13 per run: capped
         outreach.limits = lambda t: {"per_day": {"email": 40}}
         assert outreach.pace("t", w, at) == 3 and outreach.pace("t", w, at + dt.timedelta(hours=7, minutes=50)) == 10
+        outreach.mailbox_state = lambda t, w: {"left": 5}
+        assert outreach.pace("t", w, at) == outreach.pace("t", None, at) == 1  # a new mailbox never sends its 5 in one burst
     finally:
-        outreach.limits, outreach._used = real
+        outreach.limits, outreach._used, outreach.mailbox_state = real
 
 
 def test_new_subject_starts_a_new_thread(world):
@@ -849,3 +867,214 @@ def test_site_loads_without_the_database_and_recovers(world, monkeypatch):
     monkeypatch.setattr(db, "_down_until", 0.0)
     app._start_db()
     assert app._db_ready.is_set() and c.get("/api/me").status_code == 401
+
+
+# ---------------------------------------------------------------- mailbox health: checks, ramp, stops, opens, inbox tests
+
+def box(world):
+    outreach._health.clear()
+    return outreach.mailbox_state(world.tid)
+
+
+def to(world):
+    return [m["to"][0]["email"] for m in world.sent]
+
+
+def sent_from(pid, days=0.0, **kw):
+    p = outreach._get(pid)
+    outreach._touch(p, "email", "out", "b", at=outreach._now() - dt.timedelta(days=days), account="M", **kw)
+
+
+def test_addresses_are_checked_once_before_the_first_email(world):
+    good, dead, unsure = add(world.tid, 3, status="new", research=None)
+    world.addr = {one(dead)["email"]: ("bad", "invalid"), one(unsure)["email"]: ("risky", "catch_all")}
+    outreach.tick()
+    assert to(world) == [one(good)["email"]] and world.decisions == 1
+    assert one(dead)["status"] == "bounced" and "does not exist" in one(dead)["flag_reason"] and one(dead)["research"] is None  # no research spent
+    assert outreach.held(world.tid) == {unsure: outreach.UNCONFIRMED}
+    assert control.snapshot(world.tid)["prospects"]["bounced"] == 0  # nothing was sent, so nothing bounced
+    n = len(world.checked)
+    outreach.tick()
+    assert len(world.checked) == n == 3 and len(world.sent) == 1
+    control.settings(world.tid, limits={"allow_unverified": 1})
+    outreach.tick()
+    assert to(world)[1:] == [one(unsure)["email"]] and len(world.checked) == 3
+    r = control.act(world.tid, "set_email", f"id='{dead}'", "new@co.eg")
+    assert "sent email" in str(r["results"])
+    assert world.checked[-1] == "new@co.eg"
+
+
+def test_dead_address_leaves_linkedin_open(world):
+    world.accounts.append({"id": "L", "provider": "linkedin", "name": "li", "status": "running"})
+    db.q("update gtm.tenants set unipile_linkedin_account='L' where id=%s", (world.tid,))
+    unipile.listed.cache_clear(), outreach._health.clear()
+    p, = add(world.tid, linkedin_url="https://www.linkedin.com/in/x", li_id="x", li_state="not_connected", last_synced_at=outreach._now())
+    world.addr = {"*": ("bad", "invalid")}
+    seen = []
+    real = outreach._decide
+    outreach._decide = lambda p, r, t, can, notes: seen.append((can, notes)) or {**real(p, r, t, can, notes), "action": "none"}
+    outreach.step(p, "x")
+    assert seen[0][0] == ["linkedin_invite"] and "does not exist" in str(seen[0][1]) and one(p)["status"] == "active"
+
+
+def test_checker_down_sends_nothing_but_answers_replies(world):
+    p, r = add(world.tid, 2)
+    world.addr = {"*": mailbox.CheckFailed("no credits")}
+    outreach._set(r, reply_pending_at=outreach._now())
+    outreach.tick()
+    assert one(p)["email"] not in to(world) and one(r)["email"] in to(world) and one(p)["next_action_at"] > outreach._now()
+    assert db.q("select detail->>'key' k from gtm.audit_log where action='alert'")[0]["k"] == "verify"
+
+
+def test_address_that_took_earlier_emails_is_trusted(world):
+    a, b = add(world.tid, 2, last_email_id="old")
+    for i in (a, b):
+        touch(i, days=9)
+    touch(b, "event", "event", "Email bounced (x)", days=8)
+    world.addr = {"*": ("risky", "catch_all")}
+    assert mailbox.verify(one(a)) == "ok" and mailbox.verify(one(b)) == "risky"
+
+
+def test_new_mailbox_ramps_up_over_sending_days(world, monkeypatch):
+    monkeypatch.setattr(mailbox, "ramp_cap", world.ramp)
+    db.q("update gtm.tenants set outreach_limits='{\"email\": 200}' where id=%s", (world.tid,))  # the client's own limit can't lift it
+    assert (box(world)["cap"], box(world)["status"]) == (5, "Warming")
+    ids = add(world.tid, 12)
+    monkeypatch.setattr(outreach, "pace", lambda *a: 10)
+    outreach.tick(), outreach.tick()
+    assert len(world.sent) == 5 and box(world)["left"] == 0 and world.decisions == 5
+    late = next(i for i in ids if one(i)["email"] not in to(world))
+    assert "waiting until" in outreach.step(late, "manager insists") and len(world.sent) == 5
+    outreach._set(late, reply_pending_at=outreach._now(), next_action_at=outreach._now())
+    outreach.tick()
+    assert to(world)[-1] == one(late)["email"]  # answers are never held back by the ramp
+    for d in range(1, 21):
+        for i in ids[:5]:
+            sent_from(i, days=d)
+        sent_from(ids[6], days=d + 25)  # a day with one email doesn't count
+    assert box(world)["sending_days"] == 20 and box(world)["cap"] == 40 and box(world)["status"] == "Ready"
+    assert any("bounced" not in w and "warming" in w for w in control.snapshot(world.tid)["warnings"]) is False
+
+
+def test_bounces_stop_the_mailbox_until_a_person_resumes(world, monkeypatch):
+    ids = add(world.tid, 30, next_action_at=outreach._now() + dt.timedelta(days=9))
+    for i in ids:
+        sent_from(i, days=2)
+    due, wrote = add(world.tid, 2)
+    bounce = lambda i: outreach.on_webhook({"type": "email.new.bounce", "to": one(i)["email"]}, tenant=world.tid)
+    bounce(ids[0])
+    assert box(world)["status"] == "Ready"  # one bounce is not a pattern
+    bounce(ids[1])
+    assert box(world)["status"] == "Stop" and "2 of 30" in box(world)["problem"]
+    outreach._set(wrote, reply_pending_at=outreach._now())
+    outreach.tick(), outreach.tick()
+    assert one(due)["email"] not in to(world) and one(wrote)["email"] in to(world) and to(world).count("a@x.io") == 1  # told once
+    assert "mailbox is stopped" in " ".join(control.snapshot(world.tid)["blockers"])
+    assert "not worked" in outreach.step(due, "forced") and world.decisions == 1
+    monkeypatch.setattr(mailbox, "ramp_cap", world.ramp)
+    control.settings(world.tid, resume_mailbox=True)
+    m = box(world)
+    assert (m["status"], m["cap"], m["last_30_days"]["bounced"]) == ("Warming", 5, 0) and one(due)["next_action_at"] <= outreach._now()
+    with pytest.raises(ValueError):
+        control.resume_mailbox(world.tid)
+
+
+def test_broken_domain_setup_stops_and_heals_by_itself(world):
+    world.dns = {"spf": True, "dmarc": False, "dkim": None, "blocklisted": None}
+    p, = add(world.tid)
+    outreach.tick()
+    assert one(p)["email"] not in to(world) and "DMARC" in box(world)["problem"]
+    with pytest.raises(ValueError):
+        control.resume_mailbox(world.tid)  # a person can't wave this one through
+    world.dns = {"spf": None, "dmarc": None, "dkim": None, "blocklisted": None}  # lookup failed: unknown is not broken
+    db.q("update gtm.mailboxes set dns=jsonb_set(dns, '{at}', '\"2020-01-01T00:00:00+00:00\"')")
+    outreach.tick()
+    assert one(p)["email"] in to(world) or "not worked" not in outreach.step(p, "x")
+    assert box(world)["problem"] is None
+
+
+def _track(monkeypatch, world, pct=100):
+    got = {"Answer": [{"type": 5, "data": "track.lnk-fllw.com."}]}
+    monkeypatch.setattr(mailbox, "_http", NS(get=lambda *a, **k: NS(json=lambda: got)))
+    control.settings(world.tid, tracking_domain="https://Track.co.eg/", limits={"track_opens_pct": pct})
+    return got
+
+
+def test_open_tracking_counts_people_not_robots(world, monkeypatch):
+    p, q = add(world.tid, 2)
+    outreach.step(p, "x")
+    assert "html" not in world.sent[0] and "tracking_options" not in world.sent[0]  # off until there is a domain of our own
+    db.q("delete from gtm.touches"), _track(monkeypatch, world)
+    outreach._set(p, last_email_id=None)
+    outreach.step(p, "x"), outreach.step(q, "x")
+    o = world.sent[1]["tracking_options"]
+    assert o["opens"] and o["custom_domain"] == "track.co.eg" and world.sent[1]["html"] == "<div>hi there</div>" and world.sent[1]["plain_text"] == "hi there"
+    ev = lambda **kw: outreach.on_webhook({"type": "tracking.open", "account_id": "M", "payload": {"ip": "1.1.1.1", "label": o["label"], **kw}}, tenant=world.tid)
+    assert ev(potentially_bot=True, bot_reasons=["x"]) == 1 and control.opens(world.tid)["opened_people"] == 0
+    assert ev() == ev() == 1 and outreach.on_webhook({"type": "tracking.open", "payload": {"label": "nope"}}) == 0
+    r = control.opens(world.tid)
+    assert (r["tracked_people"], r["opened_people"], r["open_rate"]) == (2, 1, 0.5)
+    assert db.q("select opens, bot_opens from gtm.touches where track_id=%s", (o["label"],))[0] == {"opens": 2, "bot_opens": 1}
+
+
+def test_only_a_share_of_people_is_tracked_and_it_is_stable(world, monkeypatch):
+    _track(monkeypatch, world, 50)
+    ids = add(world.tid, 200)
+    on = [bool(outreach._track(one(i))) for i in ids]
+    assert 60 < sum(on) < 140 and on == [bool(outreach._track(one(i))) for i in ids]
+    control.settings(world.tid, limits={"track_opens_pct": 0})
+    assert not any(outreach._track(one(i)) for i in ids[:20])
+
+
+def test_tracking_domain_must_point_to_the_tracker(world, monkeypatch):
+    got = _track(monkeypatch, world)
+    got["Answer"] = [{"type": 5, "data": "evil.com."}]
+    for bad in ("track.other.com", "nonsense", "http://169.254.169.254/"):
+        with pytest.raises(ValueError):
+            control.settings(world.tid, tracking_domain=bad)
+    control.settings(world.tid, tracking_domain="")
+    assert control.opens(world.tid)["tracking"].startswith("off")
+
+
+def test_inbox_test_runs_and_a_bad_one_stops_the_mailbox(world, monkeypatch):
+    p, = add(world.tid)
+    outreach._set(p, name="Mona Adel", company="Nile Homes")
+    outreach._touch(one(p), "email", "out", "Hi Mona, how does Nile Homes qualify leads? (attached: Nile.pdf)", "Re: Nile Homes", account="M")
+    with pytest.raises(RuntimeError, match="MailReach API key"):
+        mailbox.start_test(world.tid, {"id": "M", "address": "me@x.io", "provider": "google"})
+    db.q("update gtm.users set mailreach_key_enc=%s", (unipile.encrypt("mk"),))
+    seeds = [{"email": f"s{i}@seed.com", "received_in": None} for i in range(10)]
+    state = {"public_id": "t1", "public_full_id": "mlrch-t1", "completed": False, "results": seeds}
+    calls = []
+    monkeypatch.setattr(mailbox, "_mailreach", lambda key, method, path, **kw: calls.append((key, method, path)) or state)
+    b = {"id": "M", "address": "me@x.io", "provider": "google"}
+    mailbox.start_test(world.tid, b)
+    m = world.sent[-1]
+    assert len(m["to"]) == 10 and "mlrch-t1" in m["plain_text"] and not any(x in str(m) for x in ("Mona", "Nile"))
+    with pytest.raises(RuntimeError, match="already running"):
+        mailbox.start_test(world.tid, b)
+    assert control.mailbox_card(world.tid)["mailbox"]["inbox_test"]["running"]
+    for i, s in enumerate(seeds):
+        s["received_in"] = "INBOX" if i < 8 else "SPAM"
+    state["completed"] = True
+    m = control.mailbox_card(world.tid)["mailbox"]
+    assert m["status"] == "Stop" and "80%" in m["problem"] and m["inbox_test"]["spam"] == 2
+    control.resume_mailbox(world.tid, "user")
+    assert box(world)["problem"] is None and mailbox.test_due(world.tid, {**box(world), "last_30_days": {"people": 1}})
+
+
+def test_mailbox_endpoints_belong_to_their_owner(world, monkeypatch):
+    from fastapi.testclient import TestClient
+    app, _ = _app(monkeypatch)
+    c = TestClient(app.app)
+    uid = db.q("select id from gtm.users")[0]["id"]
+    db.q("insert into gtm.sessions (token, user_id) values ('tok', %s)", (uid,))
+    assert c.get(f"/api/tenants/{world.tid}/mailbox").status_code == 401
+    c.cookies.set("session", "tok")
+    assert c.get(f"/api/tenants/{world.other}/mailbox").status_code == 404 and c.post(f"/api/tenants/{world.other}/mailbox/resume").status_code == 404
+    r = c.get(f"/api/tenants/{world.tid}/mailbox").json()
+    assert r["mailbox"]["status"] == "Ready" and not r["mailreach"] and c.post(f"/api/tenants/{world.tid}/mailbox/test").status_code == 400
+    monkeypatch.setattr(mailbox, "check_key", lambda k: None)
+    r = c.put("/api/integrations/mailreach", json={"api_key": "SECRETKEY"})
+    assert r.json()["mailreach"] and "SECRETKEY" not in r.text and mailbox.mailreach_key(world.tid) == "SECRETKEY"
+    assert "error" in tools.call("save", {"table": "mailboxes", "op": "insert", "rows": [{"account_id": "x"}]})
